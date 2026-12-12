@@ -18,6 +18,7 @@
 // After radio.h: the SDK's NEAR and FAR macros are empty ones, and dsp/hdz has
 // constexpr floats by those names.
 #include <windows.h>
+#include <shellapi.h>
 
 namespace host {
 
@@ -210,6 +211,52 @@ bool ensure_superspeed() {
   return false;
 }
 
+
+// Every re-enumeration (the USB 2 -> USB 3 switch, a replug) makes Windows rank
+// the drivers again, and the Realtek net driver (netrtwlanu.inf, 2019) outranks
+// the WinUSB package we ship (libwdi, 2012): the device comes back as class Net
+// and libusb can no longer open it ("NOT_SUPPORTED"). Re-binding needs admin, so
+// start the bundled fix-driver.ps1 elevated once and let it watch: it rebinds
+// now, and again whenever the adapter shows up under another driver while we
+// perform the switch. One UAC prompt covers the whole open.
+bool transient_open_error(const std::string &m) {
+  // While the helper is rebinding, the adapter disappears and comes back: all of
+  // these mean "try again in a moment", not "give up".
+  for (const char *k : {"NOT_SUPPORTED", "ERROR_IO", "NOT_FOUND", "NO_DEVICE", "ACCESS", "BUSY", "PIPE"})
+    if (m.find(k) != std::string::npos) return true;
+  return false;
+}
+
+bool start_driver_helper(int watch_s) {
+  wchar_t exe[MAX_PATH];
+  const DWORD n = GetModuleFileNameW(nullptr, exe, MAX_PATH);
+  if (!n || n == MAX_PATH) return false;
+  std::wstring dir(exe, n);
+  const size_t slash = dir.find_last_of(L"\\/");
+  if (slash == std::wstring::npos) return false;
+  dir.erase(slash + 1);
+  const std::wstring ps1 = dir + L"tools\\fix-driver.ps1";
+  if (GetFileAttributesW(ps1.c_str()) == INVALID_FILE_ATTRIBUTES) {
+    KP_LOGW("usb: tools\\fix-driver.ps1 not next to the exe - cannot rebind WinUSB automatically");
+    return false;
+  }
+  std::wstring args = L"-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File \"" + ps1 +
+                      L"\" -Watch " + std::to_wstring(watch_s);
+  SHELLEXECUTEINFOW sei{};
+  sei.cbSize = sizeof sei;
+  sei.fMask = SEE_MASK_FLAG_NO_UI;
+  sei.lpVerb = L"runas";
+  sei.lpFile = L"powershell.exe";
+  sei.lpParameters = args.c_str();
+  sei.nShow = SW_HIDE;
+  if (!ShellExecuteExW(&sei)) {
+    KP_LOGW("usb: driver helper did not start (win32=%lu) - run 修复驱动.bat by hand", GetLastError());
+    return false;
+  }
+  KP_LOGI("usb: driver helper started - it rebinds WinUSB whenever the adapter re-enumerates");
+  return true;
+}
+
 // libusb's codes are accurate but opaque; say what to do about them.
 std::string explain_open_error(const std::string &what) {
   auto has = [&](const char *k) { return what.find(k) != std::string::npos; };
@@ -242,20 +289,56 @@ void RadioHost::open_async() {
     _error.clear();
   }
   _worker = std::thread([this] {
+    bool helper = false;      // the elevated rebinder is running
+    bool super = false;       // the adapter is already on USB 3
+    std::string last;         // why the last attempt failed
     try {
-      // USB 2 -> USB 3 before anything opens the chip (see ensure_superspeed).
-      ensure_superspeed();
-      auto radio = std::make_unique<kp::Radio>([this](const kp::Frame &f) {
-        static std::atomic<uint64_t> n{0};
-        _frames.put(f, ++n);
-      });
       kp::set_log_debug(false);
-      radio->open(-1);  // < 0: the first RTL8812BU on the bus
-      {
-        std::lock_guard<std::mutex> lk(_rm);
-        _radio = std::move(radio);
+      for (int attempt = 0; attempt < 60; attempt++) {
+        // USB 2 -> USB 3 before anything opens the chip (see ensure_superspeed).
+        if (!super) super = ensure_superspeed();
+        try {
+          auto radio = std::make_unique<kp::Radio>([this](const kp::Frame &f) {
+            static std::atomic<uint64_t> n{0};
+            _frames.put(f, ++n);
+          });
+          radio->open(-1);  // < 0: the first RTL8812BU on the bus
+          {
+            std::lock_guard<std::mutex> lk(_rm);
+            _radio = std::move(radio);
+          }
+          _open = true;
+          last.clear();
+          {
+            std::lock_guard<std::mutex> lk(_sm);
+            _error.clear();
+          }
+          break;
+        } catch (const std::exception &e) {
+          last = e.what();
+          if (!transient_open_error(last)) break;  // a real error: retrying will not help
+          KP_LOGW("usb: open refused by the driver (%s) - retrying", last.c_str());
+          if (!helper && last.find("NOT_SUPPORTED") != std::string::npos) {
+            // Windows took the adapter back after a re-enumeration. Ask for
+            // admin once; the helper keeps rebinding while we retry.
+            helper = start_driver_helper(35);
+            if (!helper) break;
+            {
+              std::lock_guard<std::mutex> lk(_sm);
+              _error = "已请求管理员权限重绑 WinUSB（请在弹出的 UAC 上点「是」），随后自动继续…";
+            }
+          }
+          Sleep(700);
+        }
       }
-      _open = true;
+      if (!_open && !last.empty()) {
+        std::lock_guard<std::mutex> lk(_sm);
+        _error = explain_open_error(last);
+        KP_LOGE("open failed: %s", last.c_str());
+      } else if (!_open) {
+        std::lock_guard<std::mutex> lk(_sm);
+        _error = "打开适配器失败：未知错误";
+      }
     } catch (const std::exception &e) {
       std::lock_guard<std::mutex> lk(_sm);
       _error = explain_open_error(e.what());

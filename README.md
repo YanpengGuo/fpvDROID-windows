@@ -33,6 +33,8 @@
    
    成功后设备会从「网络适配器」消失，出现在「通用串行总线设备」下。
 3. 双击 `fpvDROID.exe`，点右上角 **「打开适配器」**，等约 5 秒（要往芯片里灌固件）。
+   
+   > 冷插后如果设备已经被 Realtek 网卡驱动抢走，程序会弹一次 **UAC**：点「是」，它自己把驱动绑回 WinUSB 并继续（v1.0.3 起不用再手动双击 bat）。
 
 打开成功后状态变成 `已连接 · 8822B · USB3`，点「扫描」或选频道 →「守频」就有画面了。
 
@@ -64,6 +66,8 @@
 | `I` | 空闲（停止射频） |
 | `1` `2` `3` | 画面 / 频谱 / 日志 |
 
+命令行支持 `fpvDROID.exe --open`：启动后自动按下「打开适配器」，适合做桌面快捷方式或开机自启。
+
 设置（频道、模式、增益、速率、双天线、OSD 开关、频谱范围、当前页）退出时存进 `fpvDROID.ini`，下次自动恢复。
 
 ### 信号面板里几个容易误解的开关
@@ -85,7 +89,8 @@
 | `固件上传超时` | 多为 USB2 口 / 劣质线。换 USB3 口和短线。 |
 | `适配器已连上，但驱动拒绝为它建立通道` | 芯片型号不在当前版本的支持里，或被别的程序占着。`fpvDROID.log` 里紧跟着的 `devourer [...]` 行会写明具体原因。v1.0.1 已修掉 8822B 被判「未编译支持」的问题。 |
 | USB 口明明是 3.0，设备却是 2.0（480 Mbit/s） | 8812BU 冷插默认以 USB2 枚举，这是芯片行为不是接口问题：切 USB3 要驱动写 `PAD_CTRL2` 的 `USB23_SW_MODE`，Windows 上没人替你做。v1.0.2 起程序在打开适配器时自动切换，日志出现 `Running USB bus at 5000MBit/s` 才算切成。切不过去就是口不是真 USB3、或线缺 SS 线对。 |
-| 切完 USB3 后报「设备被占用」，或驱动又变回 `netrtlwlanu.inf` | 切模式会让设备重新枚举一次，Windows 会重新给设备排名，Realtek 自带网卡驱动常常抢赢（我们的 WinUSB 包是 2012 年的，它 2019 年）。双击 **`修复驱动.bat`** 绑回 WinUSB，再点一次「打开适配器」即可。 |
+| 切完 USB3 后报 `LIBUSB_ERROR_NOT_SUPPORTED`，或驱动又变回 `netrtlwlanu.inf` | 切模式会让设备重新枚举一次，Windows 会重新给设备排名，Realtek 自带网卡驱动常常抢赢（我们的 WinUSB 包是 2012 年的，它是 2019 年的）。**v1.0.3 起不用手动处理**：程序在打开失败时会申请一次管理员权限，起 `tools\fix-driver.ps1 -Watch 35` 在后台盯着，设备一被抢走就绑回 WinUSB，程序同时每 700 ms 重试，最多 60 次，成功即自动连上——你只需要在 UAC 上点一次「是」。手动兜底仍然是双击 **`修复驱动.bat`**。 |
+| 每次打开都弹 UAC 正常吗 | 重绑驱动属于系统安装操作，必须管理员权限。v1.0.3 只在「设备真的被抢走」时才弹，一次冷插一次；同一个 USB3 口绑好之后再次打开不会再弹（日志里是 `usb: adapter already on USB 3`）。 |
 | USB3 下频谱扫不完、日志刷 `short (3 of 4 parts)` / `stray bank` / `dropped` | 这是芯片 C2H 在**某些 xHCI 控制器**上楔死的已知问题（上游实测同理，同一台机上只有个别口是好的）。换机器上另一个 USB3 口（优先直连 CPU 的 Type-C / 雷电口），或外接 PCIe USB3 卡；换到好口后 `fpvDROID.log` 里不该再刷这些行。 |
 | 打开成功但一直没画面 | 先「扫描」确认有信号；模拟图传选「模拟接收」，HDZero 选「HDZero 接收」；确认频率对得上（A1=5865 等）。 |
 | 画面卡顿、丢块数一直涨 | 降到 20 MS/s 试试，或换 USB3 口；HDZero 1080p30 对 USB3 带宽最敏感。 |
@@ -165,6 +170,7 @@ fpvDROID-windows\
 
 ## 9. 已知限制
 
+* **真机已验收（v1.0.3，冷插全自动）**：把设备打回「被 `netrtlwlanu.inf` 占着 + USB2」的原始状态，再以 `--open` 启动，日志依次是 `21:29:16 switching it to USB 3` → `21:29:18 driver helper started` → `21:29:23` / `21:29:37` 两次 `rebinding: class=Net -> oem269.inf` → `21:29:44 now: class=USBDevice` → `21:29:50 RTL8822B, USB 3, fastest continuous rate 40.0 MS/s`，全程除一次 UAC 外无人工干预。
 * **真机已验收（v1.0.2）**：在 `0bda:b812`（8822B cut=3，UMC，2T2R）上跑通固件下发、IQK、RX 使能，状态栏 `已连接 · RTL8822B`；`fpvDROID.log` 有 `Running USB bus at 5000MBit/s` 与 `RTL8822B, USB 3, fastest continuous rate 40.0 MS/s`，即链路真的到了 USB3 / 40 MS/s。
 * **C2H 楔死（host 相关，未解决）**：该验收机在 USB3 下仍刷 `short (3 of 4 parts)` / `stray bank`（长度错、内容全 0），频次约每秒数十到数百块，频谱一遍都扫不完。上游 `HANDOVER.md` 记载同一现象只出现在特定的 xHCI 控制器上（同一台机换口即好）。**这不是 fpvDROID 的软件 bug，也不是 USB 口速率没协商上**，换口 / 换控制器是当前唯一验证过的解法。
 * **固件是源码级降级产物**：与官方 mips16e2 汇编出来的字节可能不同（常量拼接已核对），射频行为需实测确认。
@@ -172,6 +178,13 @@ fpvDROID-windows\
 * 没有录制视频文件（只存 IQ）；没有 AV 输出 / 眼镜模式；没有多网卡同时收。
 
 ## 10. 变更记录
+
+### v1.0.3（2026-12-12）
+
+* 加：**「打开适配器」自带驱动自愈**。打开失败于 `LIBUSB_ERROR_NOT_SUPPORTED` 时，程序以管理员身份起 `tools\fix-driver.ps1 -Watch 35`，助手每 600 ms 检查一次设备 class，只要不是 `USBDevice` 就重绑 WinUSB；程序侧同时每 700 ms 重试、最多 60 次（`NOT_SUPPORTED / ERROR_IO / NOT_FOUND / NO_DEVICE / ACCESS / BUSY / PIPE` 都按瞬时错误处理），重绑一完成就自动连上。不再需要「点开 → 被网卡驱动抢走 → 双击 bat → 再点开」。
+* 加：命令行参数 `--open`，启动即打开适配器（配合快捷方式/自启）。
+* 改：`fix-driver.ps1` 增加 `-Watch <秒>` 监视模式，与手动双击 `修复驱动.bat` 的单次模式共用同一份脚本。
+* 改：`build.py` 链接 `-lshell32`（`ShellExecuteExW`）。
 
 ### v1.0.2（2026-12-12）
 

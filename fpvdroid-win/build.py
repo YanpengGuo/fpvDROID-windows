@@ -373,7 +373,7 @@ def main():
         print("\n%d part(s) failed - not linking." % bad)
         return 1
 
-    libs = ["-mwindows", "-municode", "-lsetupapi", "-lwinusb", "-lole32", "-luser32", "-lgdi32", "-lshlwapi",
+    libs = ["-mwindows", "-municode", "-lsetupapi", "-lwinusb", "-lole32", "-luser32", "-lgdi32", "-lshlwapi", "-lshell32",
             "-lshcore", "-ldwmapi", "-lavrt", "-lws2_32", "-lhid", "-static"]
     exe = os.path.join(DIST, "fpvDROID.exe")
     code, log = run([ZIG, "c++", "-target", WIN, "-O2", "-o", exe] + objs + libs)

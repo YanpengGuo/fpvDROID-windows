@@ -80,6 +80,7 @@ struct App {
   std::wstring banner;  // transient message
   double banner_s = 0;
   bool swept = false;
+  bool autostart = false;  // --open: press "open adapter" once the window is up
   std::string exe_dir;
 
   js::Value status;
@@ -948,6 +949,13 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     }
     case WM_TIMER: {
       if (!a) return 0;
+      if (a->autostart) {
+        a->autostart = false;
+        if (!a->radio.open() && !a->radio.opening()) {
+          a->radio.open_async();
+          say(*a, L"正在打开适配器（约 5 秒）…");
+        }
+      }
       // frames
       {
         host::FrameBuffer &fb = a->radio.frames();
@@ -1008,6 +1016,8 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 }  // namespace
 
 int APIENTRY wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int) {
+  // --open starts the adapter as soon as the window is up (shortcuts, scripts).
+  const bool want_open = std::wstring(GetCommandLineW()).find(L"--open") != std::wstring::npos;
   // Per-monitor v2 so the layout is in device pixels on scaled displays;
   // older Windows falls back to the system-DPI call.
   if (auto setctx = reinterpret_cast<BOOL(WINAPI *)(HANDLE)>(GetProcAddress(
@@ -1020,6 +1030,7 @@ int APIENTRY wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int) {
   CreateDirectoryW(ui_w(app.exe_dir + "\\rec").c_str(), nullptr);  // IQ recordings land here
   load_settings(app.st, app.exe_dir);
   app.page = app.st.page;
+  app.autostart = want_open;
 
   WNDCLASSEXW wc{};
   wc.cbSize = sizeof wc;
