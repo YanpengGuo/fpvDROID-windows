@@ -1,0 +1,1066 @@
+// fpvDROID for Windows: the shell around native/radio and native/dsp.
+//
+// One window, custom drawn into a memory bitmap. The left page is the picture
+// (or the spectrum, or the log); the right sidebar holds the modes, the channel
+// table, the scan's findings and the signal switches.
+#include <windows.h>
+#include <windowsx.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdarg>
+#include <cstdio>
+#include <cstring>
+#include <mutex>
+#include <string>
+#include <vector>
+
+#include "pilots.h"
+#include "radio_host.h"
+#include "spectrum.h"
+#include "ui.h"
+#include "video.h"
+
+namespace {
+
+const char *kAppName = "fpvDROID";
+const char *kTitle = "fpvDROID — RTL8812BU FPV 接收机";
+
+struct Settings {
+  int channel = 0;          // index into kp::fpv_channels()
+  int kind = 0;             // 0 analog, 1 HDZero
+  int rate = 1;             // 1 = 40 MS/s, 2 = 20 MS/s
+  double gain_db = -1;      // < 0: automatic
+  int diversity = 0;        // 0 off, 1 combine, 2 best
+  bool offset = false;
+  bool osd = true;
+  bool comb = false;
+  bool smooth = false;
+  bool strips = true;
+  bool conceal = true;
+  bool app_gain = true;
+  bool blind_spot = true;
+  double span_lo = 5645, span_hi = 5945;
+  int page = 0;  // 0 picture, 1 spectrum, 2 log
+};
+
+struct App {
+  HWND hwnd = nullptr;
+  host::RadioHost radio;
+  Ui ui;
+  Theme theme;
+  Settings st;
+
+  RECT client{};
+  int page = 0;
+  int side_scroll = 0;
+  int side_content = 0;  // px of sidebar content, measured while painting
+  int log_scroll = 0;
+
+  HDC back = nullptr;
+  HBITMAP back_bmp = nullptr;
+  int back_w = 0, back_h = 0;
+
+  // the picture: a 32-bit top-down DIB the decoder's frames are copied into
+  HDC dib_dc = nullptr;
+  HBITMAP dib_bmp = nullptr;
+  void *dib_bits = nullptr;
+  int dib_w = 0, dib_h = 0;
+  int vid_w = 0, vid_h = 0;
+
+  int mx_cache = 0, my_cache = 0;
+  bool mouse_down = false;
+
+  bool applied = false;  // settings pushed to a freshly opened radio
+  uint64_t drawn = 0;
+  double fps_t0 = 0;
+  uint64_t fps_n = 0;
+  double fps = 0;
+  double last_status_s = 0;
+  std::wstring banner;  // transient message
+  double banner_s = 0;
+  bool swept = false;
+  std::string exe_dir;
+
+  js::Value status;
+  std::string cur_freq_text;
+};
+
+double now_s() {
+  static LARGE_INTEGER f{};
+  static LARGE_INTEGER t0{};
+  if (!f.QuadPart) {
+    QueryPerformanceFrequency(&f);
+    QueryPerformanceCounter(&t0);
+  }
+  LARGE_INTEGER t;
+  QueryPerformanceCounter(&t);
+  return double(t.QuadPart - t0.QuadPart) / double(f.QuadPart);
+}
+
+std::string exe_dir() {
+  char buf[MAX_PATH];
+  GetModuleFileNameA(nullptr, buf, MAX_PATH);
+  std::string p(buf);
+  const size_t slash = p.find_last_of("\\/");
+  return slash == std::string::npos ? std::string(".") : p.substr(0, slash);
+}
+
+// ---------------------------------------------------------------- settings
+
+void load_settings(Settings &s, const std::string &dir) {
+  FILE *f = std::fopen((dir + "\\fpvDROID.ini").c_str(), "rb");
+  if (!f) return;
+  char line[256];
+  while (std::fgets(line, sizeof line, f)) {
+    char key[64] = {0};
+    double v = 0;
+    if (std::sscanf(line, "%63[^=]=%lf", key, &v) != 2) continue;
+    const std::string k(key);
+    if (k == "channel") s.channel = int(v);
+    else if (k == "kind") s.kind = int(v);
+    else if (k == "rate") s.rate = int(v);
+    else if (k == "gain") s.gain_db = v;
+    else if (k == "diversity") s.diversity = int(v);
+    else if (k == "offset") s.offset = v != 0;
+    else if (k == "osd") s.osd = v != 0;
+    else if (k == "comb") s.comb = v != 0;
+    else if (k == "smooth") s.smooth = v != 0;
+    else if (k == "strips") s.strips = v != 0;
+    else if (k == "conceal") s.conceal = v != 0;
+    else if (k == "app_gain") s.app_gain = v != 0;
+    else if (k == "blind_spot") s.blind_spot = v != 0;
+    else if (k == "span_lo") s.span_lo = v;
+    else if (k == "span_hi") s.span_hi = v;
+    else if (k == "page") s.page = int(v);
+  }
+  std::fclose(f);
+  const int n = int(kp::fpv_channels().size());
+  if (s.channel < 0 || s.channel >= n) s.channel = 0;
+}
+
+void save_settings(const Settings &s, const std::string &dir) {
+  FILE *f = std::fopen((dir + "\\fpvDROID.ini").c_str(), "wb");
+  if (!f) return;
+  std::fprintf(f, "channel=%d\nkind=%d\nrate=%d\n", s.channel, s.kind, s.rate);
+  std::fprintf(f, "gain=%.2f\ndiversity=%d\n", s.gain_db, s.diversity);
+  std::fprintf(f, "offset=%d\nosd=%d\ncomb=%d\nsmooth=%d\nstrips=%d\nconceal=%d\n", int(s.offset), int(s.osd),
+               int(s.comb), int(s.smooth), int(s.strips), int(s.conceal));
+  std::fprintf(f, "app_gain=%d\nblind_spot=%d\n", int(s.app_gain), int(s.blind_spot));
+  std::fprintf(f, "span_lo=%.0f\nspan_hi=%.0f\npage=%d\n", s.span_lo, s.span_hi, s.page);
+  std::fclose(f);
+}
+
+// ---------------------------------------------------------------- radio glue
+
+kp::PictureOpts picture_of(const Settings &s) {
+  kp::PictureOpts p;
+  p.comb = s.comb;
+  p.smooth_lines = s.smooth;
+  p.strips = s.strips;
+  return p;
+}
+
+void apply_settings(App &a) {
+  a.radio.set_picture(picture_of(a.st));
+  a.radio.set_gain(a.st.gain_db);
+  a.radio.set_offset(a.st.offset);
+  a.radio.set_diversity(a.st.diversity);
+  a.radio.set_osd(a.st.osd);
+  a.radio.set_conceal(a.st.conceal);
+  a.radio.set_app_gain(a.st.app_gain);
+  a.radio.set_blind_spot(a.st.blind_spot);
+  a.radio.set_rate(a.st.rate);
+}
+
+double channel_mhz(const Settings &s) {
+  const auto &ch = kp::fpv_channels();
+  return ch[size_t(s.channel) % ch.size()].mhz;
+}
+
+std::wstring channel_name(const Settings &s) {
+  const auto &ch = kp::fpv_channels();
+  return ui_w(ch[size_t(s.channel) % ch.size()].name);
+}
+
+kp::Kind kind_of(const Settings &s) { return s.kind == 1 ? kp::Kind::Hdz : kp::Kind::Analog; }
+
+void say(App &a, const std::wstring &text) {
+  a.banner = text;
+  a.banner_s = now_s();
+}
+
+void watch_now(App &a) {
+  if (!a.radio.open()) {
+    say(a, L"适配器未打开");
+    return;
+  }
+  a.radio.watch(channel_mhz(a.st), kind_of(a.st));
+  a.page = 0;
+  say(a, std::wstring(L"守频 ") + channel_name(a.st));
+}
+
+void scan_now(App &a) {
+  if (!a.radio.open()) {
+    say(a, L"适配器未打开");
+    return;
+  }
+  a.radio.scan(channel_mhz(a.st), kind_of(a.st));
+  say(a, L"扫描中…");
+}
+
+// ---------------------------------------------------------------- drawing
+
+void ensure_back(App &a, int w, int h) {
+  if (a.back && a.back_w == w && a.back_h == h) return;
+  if (a.back_bmp) {
+    DeleteObject(a.back_bmp);
+    a.back_bmp = nullptr;
+  }
+  if (a.back) {
+    DeleteDC(a.back);
+    a.back = nullptr;
+  }
+  HDC screen = GetDC(a.hwnd);
+  a.back = CreateCompatibleDC(screen);
+  a.back_bmp = CreateCompatibleBitmap(screen, w, h);
+  SelectObject(a.back, a.back_bmp);
+  ReleaseDC(a.hwnd, screen);
+  a.back_w = w;
+  a.back_h = h;
+}
+
+void pill(App &a, HDC dc, int x, int y, const std::wstring &text, COLORREF fg, COLORREF bg) {
+  const int w = ui_text_w(dc, text, 12) + 16;
+  RECT r{x, y, x + w, y + 20};
+  ui_round(dc, r, 3, bg, bg);
+  ui_text_in(dc, r, text, 12, fg, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+}
+
+std::wstring fmt(const wchar_t *f, ...) {
+  wchar_t buf[512];
+  va_list ap;
+  va_start(ap, f);
+  _vsnwprintf_s(buf, 512, _TRUNCATE, f, ap);
+  va_end(ap);
+  return std::wstring(buf);
+}
+
+void ensure_dib(App &a, int w, int h) {
+  if (a.dib_dc && a.dib_w == w && a.dib_h == h && a.dib_bits) return;
+  if (a.dib_bmp) {
+    DeleteObject(a.dib_bmp);
+    a.dib_bmp = nullptr;
+    a.dib_bits = nullptr;
+  }
+  if (a.dib_dc) {
+    DeleteDC(a.dib_dc);
+    a.dib_dc = nullptr;
+  }
+  BITMAPINFO bi{};
+  bi.bmiHeader.biSize = sizeof bi.bmiHeader;
+  bi.bmiHeader.biWidth = w;
+  bi.bmiHeader.biHeight = -h;  // top-down: the decoder's line 0 is the top
+  bi.bmiHeader.biPlanes = 1;
+  bi.bmiHeader.biBitCount = 32;
+  bi.bmiHeader.biCompression = BI_RGB;
+  HDC screen = GetDC(a.hwnd);
+  a.dib_dc = CreateCompatibleDC(screen);
+  a.dib_bmp = CreateDIBSection(screen, &bi, DIB_RGB_COLORS, &a.dib_bits, nullptr, 0);
+  SelectObject(a.dib_dc, a.dib_bmp);
+  ReleaseDC(a.hwnd, screen);
+  a.dib_w = w;
+  a.dib_h = h;
+}
+
+// Colour bars behind the picture: something to look at, and a check that the
+// DIB, the scaling and the window all work before any adapter is opened.
+void paint_bars(App &a, HDC dc, const RECT &area) {
+  static const COLORREF bars[7] = {RGB(196, 196, 196), RGB(196, 196, 40), RGB(40, 196, 196), RGB(40, 196, 40),
+                                   RGB(196, 40, 196), RGB(196, 40, 40), RGB(40, 40, 196)};
+  const int w = area.right - area.left, h = area.bottom - area.top;
+  if (w <= 0 || h <= 0) return;
+  const int bh = h * 2 / 3;
+  for (int i = 0; i < 7; i++) {
+    RECT r{area.left + w * i / 7, area.top, area.left + w * (i + 1) / 7, area.top + bh};
+    ui_fill(dc, r, bars[i]);
+  }
+  RECT low{area.left, area.top + bh, area.right, area.bottom};
+  ui_fill(dc, low, RGB(18, 18, 20));
+  for (int i = 0; i < 7; i++) {
+    RECT r{area.left + w * i / 7, area.top + bh, area.left + w * (i + 1) / 7, area.top + bh + (h - bh) / 3};
+    ui_fill(dc, r, bars[6 - i]);
+  }
+}
+
+// The picture page: the decoded frames, or the bars until one arrives.
+void paint_picture(App &a, HDC dc, const RECT &area) {
+  ui_fill(dc, area, a.theme.video_bg);
+
+  host::FrameBuffer &fb = a.radio.frames();
+  {
+    std::lock_guard<std::mutex> lk(fb.m);
+    if (fb.seq != a.drawn && fb.w > 0 && fb.h > 0 && !fb.px.empty()) {
+      ensure_dib(a, fb.w, fb.h);
+      if (a.dib_bits) std::memcpy(a.dib_bits, fb.px.data(), size_t(fb.w) * fb.h * 4);
+      a.vid_w = fb.w;
+      a.vid_h = fb.h;
+      a.drawn = fb.seq;
+      a.fps_n++;
+    }
+  }
+
+  RECT target = area;
+  if (a.vid_w > 0 && a.vid_h > 0 && a.dib_dc) {
+    const double scale = std::min(double(area.right - area.left) / a.vid_w,
+                                  double(area.bottom - area.top) / a.vid_h);
+    const int w = std::max(1, int(a.vid_w * scale)), h = std::max(1, int(a.vid_h * scale));
+    const int x = area.left + ((area.right - area.left) - w) / 2;
+    const int y = area.top + ((area.bottom - area.top) - h) / 2;
+    SetStretchBltMode(dc, HALFTONE);
+    SetBrushOrgEx(dc, 0, 0, nullptr);
+    StretchBlt(dc, x, y, w, h, a.dib_dc, 0, 0, a.vid_w, a.vid_h, SRCCOPY);
+    target = RECT{x, y, x + w, y + h};
+  } else {
+    paint_bars(a, dc, area);
+    ui_text_in(dc, area, L"无信号 — 打开适配器后按「扫描」或「守频」", 18, RGB(240, 240, 240),
+               DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+  }
+
+  // HUD
+  const js::Value st = a.radio.status();
+  const js::Value *video = st.find("video");
+  const std::string mode = st.find("mode") ? st.find("mode")->s() : "idle";
+  std::wstring hud = fmt(L"%s  %.0f MHz  %s", channel_name(a.st).c_str(), channel_mhz(a.st),
+                         kind_of(a.st) == kp::Kind::Hdz ? L"HDZero" : L"模拟");
+  std::wstring line2 = ui_w(mode);
+  if (st.find("chip")) line2 += L"  " + ui_w(st.find("chip")->s());
+  if (st.find("snr_db") && st.find("snr_db")->d(-1) >= 0) line2 += fmt(L"  SNR %.1f dB", st.find("snr_db")->d());
+  std::wstring line3;
+  bool locked = false;
+  if (video) {
+    locked = video->find("locked") && video->find("locked")->flag();
+    line3 = fmt(L"视频 %s  %s  %.1f fps", locked ? L"锁定" : L"未锁定",
+                ui_w(video->find("std") ? video->find("std")->s() : "").c_str(),
+                video->find("fps") ? video->find("fps")->d() : 0.0);
+    if (video->find("colour") && video->find("colour")->flag()) line3 += L"  彩色";
+  }
+  int box_w = ui_text_w(dc, hud, 15, true);
+  box_w = std::max(box_w, ui_text_w(dc, line2, 12));
+  if (!line3.empty()) box_w = std::max(box_w, ui_text_w(dc, line3, 12));
+  RECT plate{target.left + 4, target.top + 4, target.left + 12 + box_w + 10,
+             target.top + 4 + (line3.empty() ? 48 : 68)};
+  ui_fill(dc, plate, RGB(12, 14, 18));
+  ui_text(dc, target.left + 12, target.top + 6, hud, 15, RGB(240, 244, 250), true);
+  ui_text(dc, target.left + 12, target.top + 30, line2, 12, RGB(200, 210, 222));
+  if (!line3.empty())
+    ui_text(dc, target.left + 12, target.top + 48, line3, 12,
+            locked ? RGB(150, 226, 176) : RGB(214, 160, 150));
+  if (a.vid_w > 0) {
+    const std::wstring res = fmt(L"%d x %d", a.vid_w, a.vid_h);
+    ui_text(dc, target.right - ui_text_w(dc, res, 12) - 10, target.bottom - 24, res, 12, RGB(150, 160, 172));
+  }
+}
+
+void paint_spectrum(App &a, HDC dc, const RECT &area) {
+  ui_fill(dc, area, RGB(12, 14, 18));
+  RECT plot{area.left + 44, area.top + 34, area.right - 12, area.bottom - 26};
+  if (plot.right <= plot.left + 20 || plot.bottom <= plot.top + 20) return;
+
+  const js::Value sp = a.radio.spectrum();
+  const double lo = a.st.span_lo, hi = a.st.span_hi;
+  const js::Value *db = sp.find("db");
+  const double first = sp.find("first_mhz") ? sp.find("first_mhz")->d() : lo;
+  const double bin = sp.find("bin_mhz") ? sp.find("bin_mhz")->d() : 0;
+  const int n = db ? int(db->size()) : 0;
+
+  // frame and dB grid
+  for (int g = 0; g <= 4; g++) {
+    const int y = plot.bottom - (plot.bottom - plot.top) * g / 4;
+    RECT line{plot.left, y, plot.right, y + 1};
+    ui_fill(dc, line, RGB(30, 34, 40));
+    const std::wstring lab = fmt(L"%d", g * 10);
+    ui_text(dc, plot.left - 8 - ui_text_w(dc, lab, 11), y - 7, lab, 11, a.theme.dim);
+  }
+  {
+    // header row, right aligned: "dB（噪声底以上）   <n> 遍"
+    const std::wstring cap = L"dB（噪声底以上）";
+    const int sweeps = sp.find("sweeps") ? int(sp.find("sweeps")->d()) : 0;
+    const std::wstring cnt = fmt(L"%d 遍", sweeps);
+    const int cw = ui_text_w(dc, cap, 11), nw = ui_text_w(dc, cnt, 11);
+    ui_text(dc, plot.right - nw, area.top + 6, cnt, 11, a.theme.dim);
+    ui_text(dc, plot.right - nw - 16 - cw, area.top + 6, cap, 11, a.theme.dim);
+  }
+
+  // spectrum area
+  if (n > 0 && bin > 0) {
+    HPEN pen = CreatePen(PS_SOLID, 1, RGB(90, 200, 255));
+    HGDIOBJ old = SelectObject(dc, pen);
+    POINT prev{};
+    bool have = false;
+    const double span = hi - lo;
+    for (int i = 0; i < n; i++) {
+      const js::Value &v = db->at(size_t(i));
+      const double f = first + bin * i;
+      if (f < lo || f > hi) {
+        have = false;
+        continue;
+      }
+      const int x = plot.left + int((f - lo) / span * (plot.right - plot.left));
+      const double d = v.type == js::Value::Num ? v.d() : 0.0;
+      const double frac = d / 40.0;
+      const int y = plot.bottom - int((frac < 0 ? 0 : (frac > 1 ? 1 : frac)) * (plot.bottom - plot.top));
+      if (have) {
+        MoveToEx(dc, prev.x, prev.y, nullptr);
+        LineTo(dc, x, y);
+      }
+      prev = POINT{x, y};
+      have = true;
+    }
+    SelectObject(dc, old);
+    DeleteObject(pen);
+  }
+
+  // channel ticks
+  const auto &chs = kp::fpv_channels();
+  for (const auto &c : chs) {
+    if (c.mhz < lo || c.mhz > hi) continue;
+    const int x = plot.left + int((c.mhz - lo) / (hi - lo) * (plot.right - plot.left));
+    RECT tick{x, plot.top, x + 1, plot.bottom};
+    ui_fill(dc, tick, RGB(38, 44, 52));
+    if (x % 2) ui_text(dc, x - 6, plot.bottom + 2, ui_w(c.name), 9, RGB(120, 130, 142));
+  }
+
+  // signals heard
+  const js::Value *signals = sp.find("signals");
+  if (signals) {
+    for (size_t i = 0; i < signals->size(); i++) {
+      const js::Value &s = signals->at(i);
+      const double slo = s.find("lo_mhz") ? s.find("lo_mhz")->d() : 0;
+      const double shi = s.find("hi_mhz") ? s.find("hi_mhz")->d() : 0;
+      if (shi < lo || slo > hi) continue;
+      const int x0 = plot.left + int((std::max(slo, lo) - lo) / (hi - lo) * (plot.right - plot.left));
+      const int x1 = plot.left + int((std::min(shi, hi) - lo) / (hi - lo) * (plot.right - plot.left));
+      const std::string kind = s.find("kind") ? s.find("kind")->s() : "";
+      COLORREF c = RGB(120, 130, 150);
+      if (kind == "dji") c = RGB(240, 140, 90);
+      else if (kind == "hdzero" || kind == "hdzero_narrow") c = RGB(120, 220, 255);
+      else if (kind == "digital") c = RGB(180, 160, 250);
+      else if (kind == "wifi") c = RGB(120, 200, 140);
+      RECT band{x0, plot.top, std::max(x1, x0 + 2), plot.top + 4};
+      ui_fill(dc, band, c);
+      if (x1 - x0 > 24) ui_text(dc, x0 + 2, plot.top + 6, ui_w(s.find("label") ? s.find("label")->s() : ""), 10, c);
+    }
+  }
+
+  // the step being taken
+  if (sp.find("at_mhz") && sp.find("at_mhz")->d() > 0) {
+    const double at = sp.find("at_mhz")->d();
+    if (at >= lo && at <= hi) {
+      const int x = plot.left + int((at - lo) / (hi - lo) * (plot.right - plot.left));
+      RECT mark{x, plot.top, x + 1, plot.bottom};
+      ui_fill(dc, mark, a.theme.warn);
+    }
+  }
+
+  // axis labels
+  ui_text(dc, plot.left - 6, plot.bottom + 16, fmt(L"%.0f", lo), 11, a.theme.dim);
+  const std::wstring right = fmt(L"%.0f MHz", hi);
+  ui_text(dc, plot.right - ui_text_w(dc, right, 11), plot.bottom + 16, right, 11, a.theme.dim);
+  if (!a.radio.open())
+    ui_text_in(dc, area, L"适配器未打开", 16, a.theme.dim, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+}
+
+void paint_log(App &a, HDC dc, const RECT &area) {
+  ui_fill(dc, area, RGB(12, 14, 18));
+  auto lines = a.radio.log_tail(400);
+  const int lh = 18;
+  const int rows = (area.bottom - area.top) / lh;
+  const int from = std::max(0, int(lines.size()) - rows - a.log_scroll);
+  int y = area.top + 4;
+  for (int i = from; i < int(lines.size()) && y < area.bottom - lh; i++, y += lh) {
+    const auto &l = lines[size_t(i)];
+    COLORREF c = l.level >= 2 ? a.theme.bad : (l.level == 1 ? a.theme.warn : RGB(178, 186, 198));
+    ui_text(dc, area.left + 8, y, ui_w(l.text), 12, c);
+  }
+  if (lines.empty())
+    ui_text_in(dc, area, L"还没有日志。打开适配器后这里会显示射频与解码的进展。", 14, a.theme.dim,
+               DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+}
+
+// ---------------------------------------------------------------- sidebar
+
+int section(HDC dc, const Theme &t, int x, int y, int w, const wchar_t *title) {
+  ui_text(dc, x, y, title, 13, t.dim, true);
+  RECT line{x, y + 20, x + w, y + 21};
+  ui_fill(dc, line, t.line);
+  return y + 28;
+}
+
+void paint_sidebar(App &a, HDC dc, const RECT &side) {
+  Ui &ui = a.ui;
+  ui_fill(dc, side, a.theme.panel);
+  RECT edge{side.left, side.top, side.left + 1, side.bottom};
+  ui_fill(dc, edge, a.theme.line);
+
+  const int saved_dc = SaveDC(dc);
+  IntersectClipRect(dc, side.left + 1, side.top, side.right, side.bottom);
+  if (a.side_scroll) SetViewportOrgEx(dc, 0, -a.side_scroll, nullptr);
+
+  const int x = side.left + 14;
+  const int w = (side.right - side.left) - 28;
+  int y = side.top + 12;
+
+  // adapter
+  y = section(dc, a.theme, x, y, w, L"适配器");
+  {
+    const bool open = a.radio.open();
+    const bool busy = a.radio.opening();
+    RECT b{x, y, x + w / 2 - 4, y + 30};
+    std::wstring label = open ? L"关闭适配器" : (busy ? L"正在打开…" : L"打开适配器");
+    if (ui_button(ui, b, label, open, !busy)) {
+      if (open) {
+        a.radio.close();
+        a.applied = false;
+        say(a, L"适配器已关闭");
+      } else {
+        a.radio.open_async();
+        say(a, L"正在打开适配器（约 5 秒）…");
+      }
+    }
+    RECT b2{b.right + 8, y, x + w, y + 30};
+    if (ui_button(ui, b2, L"OSD 字体", false, open)) {
+      std::string why;
+      if (a.radio.load_osd_font(a.exe_dir + "\\assets\\osd\\BTFL_000.bmp", &why))
+        say(a, L"HDZero OSD 字体已载入");
+      else
+        say(a, ui_w(why));
+    }
+    y += 36;
+    std::wstring state = open ? L"已连接" : (busy ? L"打开中" : L"未连接");
+    const js::Value st = a.radio.status();
+    if (open) {
+      state += L" · ";
+      state += ui_w(st.find("chip") ? st.find("chip")->s() : "8812BU");
+      if (st.find("usb3") && st.find("usb3")->flag()) state += L" · USB3";
+      else state += L" · USB2";
+      if (st.find("dead") && st.find("dead")->flag()) state += L" · 已断流";
+    }
+    ui_text(dc, x, y, state, 12, open ? a.theme.ok : a.theme.dim);
+    y += 20;
+    const std::string err = a.radio.error();
+    if (!err.empty()) {
+      ui_text_in(dc, RECT{x, y, x + w, y + 34}, ui_w(err), 11, a.theme.bad, DT_LEFT | DT_WORDBREAK);
+      y += 36;
+    }
+  }
+
+  // modes
+  y = section(dc, a.theme, x, y, w, L"模式");
+  {
+    const int bw = (w - 8) / 3;
+    RECT r1{x, y, x + bw, y + 28}, r2{x + bw + 4, y, x + 2 * bw + 4, y + 28},
+        r3{x + 2 * bw + 8, y, x + w, y + 28};
+    if (ui_button(ui, r1, L"扫描")) scan_now(a);
+    if (ui_button(ui, r2, L"守频")) watch_now(a);
+    if (ui_button(ui, r3, L"空闲")) {
+      a.radio.idle();
+      say(a, L"已空闲");
+    }
+    y += 34;
+    RECT r4{x, y, x + bw, y + 26}, r5{x + bw + 4, y, x + 2 * bw + 4, y + 26},
+        r6{x + 2 * bw + 8, y, x + w, y + 26};
+    if (ui_button(ui, r4, L"频谱扫描", a.page == 1)) {
+      a.page = 1;
+      a.radio.sweep(a.st.span_lo, a.st.span_hi);
+      a.radio.want_spectrum(true, a.st.span_lo, a.st.span_hi);
+      say(a, L"正在扫描频谱");
+    }
+    if (ui_button(ui, r5, L"停止扫描")) {
+      a.radio.idle();
+      a.radio.want_spectrum(false, a.st.span_lo, a.st.span_hi);
+      say(a, L"已停止");
+    }
+    RECT r6b = r6;
+    if (ui_button(ui, r6b, L"测试流")) {
+      a.radio.stream_test(a.st.rate, 5.0);
+      say(a, L"测试 5 秒数据流");
+    }
+    y += 32;
+  }
+
+  // findings
+  const js::Value st = a.radio.status();
+  const js::Value *pilots = st.find("pilots");
+  y = section(dc, a.theme, x, y, w, L"发现");
+  {
+    if (!pilots || pilots->size() == 0) {
+      ui_text(dc, x, y, st.find("mode") && std::string(st.find("mode")->s()) == "scan" ? L"扫描中…" : L"暂无（先扫描）",
+              12, a.theme.dim);
+      y += 20;
+    } else {
+      const size_t n = std::min<size_t>(pilots->size(), 5);
+      for (size_t i = 0; i < n; i++) {
+        const js::Value &p = pilots->at(i);
+        RECT row{x, y, x + w, y + 22};
+        const bool hot = ui.hover(row);
+        if (hot) ui_fill(dc, row, a.theme.panel2);
+        const std::string kind = p.find("kind") ? p.find("kind")->s() : "analog";
+        const std::wstring text =
+            fmt(L"%s  %.0f MHz  %s  %.0f dB", ui_w(p.find("name") ? p.find("name")->s() : "").c_str(),
+                p.find("mhz") ? p.find("mhz")->d() : 0.0, kind == "hdzero" ? L"HDZero" : L"模拟",
+                p.find("snr") ? p.find("snr")->d() : 0.0);
+        ui_text(dc, x + 2, y + 3, text, 12, hot ? a.theme.accent : a.theme.text);
+        if (ui.take_click(row) && a.radio.open()) {
+          a.st.kind = kind == "hdzero" ? 1 : 0;
+          a.radio.watch(p.find("mhz")->d(), kind_of(a.st));
+          a.page = 0;
+          say(a, fmt(L"守频 %.0f MHz", p.find("mhz")->d()));
+        }
+        y += 22;
+      }
+    }
+  }
+
+  // channels
+  y = section(dc, a.theme, x, y, w, L"频道");
+  {
+    const auto &chs = kp::fpv_channels();
+    const int per = 8;
+    const int cw = (w - 22) / per;
+    int i = 0;
+    char band = 0;
+    for (const auto &c : chs) {
+      const int col = i % per;
+      const int row = i / per;
+      if (col == 0) band = c.name[0];
+      const int cx = x + 18 + col * (cw + 2);
+      const int cy = y + row * 24;
+      if (col == 0) ui_text(dc, x, cy + 3, std::wstring(1, wchar_t(band)), 12, a.theme.dim, true);
+      RECT r{cx, cy, cx + cw - 2, cy + 20};
+      const bool active = int(&c - chs.data()) == a.st.channel;
+      if (ui_chip(ui, r, ui_w(c.name), active)) {
+        a.st.channel = int(&c - chs.data());
+        if (a.radio.open() && (st.find("mode") && std::string(st.find("mode")->s()) == "watch")) watch_now(a);
+      }
+      i++;
+    }
+    y += ((int(chs.size()) + per - 1) / per) * 24 + 4;
+  }
+
+  // picture
+  y = section(dc, a.theme, x, y, w, L"画面");
+  {
+    const int half = (w - 10) / 2;
+    RECT r1{x, y, x + half, y + 22}, r2{x + half + 10, y, x + w, y + 22};
+    bool a1 = a.st.comb, a2 = a.st.smooth, a3 = a.st.strips, a4 = a.st.conceal;
+    if (ui_toggle(ui, r1, L"梳状滤波", &a1)) {
+      a.st.comb = a1;
+      a.radio.set_picture(picture_of(a.st));
+    }
+    if (ui_toggle(ui, r2, L"平滑行", &a2)) {
+      a.st.smooth = a2;
+      a.radio.set_picture(picture_of(a.st));
+    }
+    RECT r3{x, y + 26, x + half, y + 48}, r4b{x + half + 10, y + 26, x + w, y + 48};
+    if (ui_toggle(ui, r3, L"分条推送", &a3)) {
+      a.st.strips = a3;
+      a.radio.set_picture(picture_of(a.st));
+    }
+    if (ui_toggle(ui, r4b, L"隐藏撕裂", &a4)) {
+      a.st.conceal = a4;
+      a.radio.set_conceal(a4);
+    }
+    y += 54;
+  }
+
+  // signal
+  y = section(dc, a.theme, x, y, w, L"信号");
+  {
+    double gain = a.st.gain_db;
+    std::wstring shown = gain < 0 ? L"自动" : fmt(L"%.0f dB", gain);
+    if (ui_slider(ui, 11, RECT{x, y, x + w, y + 34}, &gain, -1, 60, L"增益", shown)) {
+    }
+    if (std::fabs(gain - a.st.gain_db) > 0.05) {
+      a.st.gain_db = gain < 0.5 ? -1 : gain;
+      a.radio.set_gain(a.st.gain_db);
+    }
+    y += 40;
+
+    const int half = (w - 10) / 2;
+    RECT r1{x, y, x + half, y + 22}, r2{x + half + 10, y, x + w, y + 22};
+    bool off = a.st.offset, osd = a.st.osd;
+    if (ui_toggle(ui, r1, L"偏调", &off)) {
+      a.st.offset = off;
+      a.radio.set_offset(off);
+    }
+    if (ui_toggle(ui, r2, L"HDZero OSD", &osd)) {
+      a.st.osd = osd;
+      a.radio.set_osd(osd);
+    }
+    y += 26;
+    bool bs = a.st.blind_spot, ag = a.st.app_gain;
+    RECT r3{x, y, x + half, y + 22}, r4b{x + half + 10, y, x + w, y + 22};
+    if (ui_toggle(ui, r3, L"盲点修复", &bs)) {
+      a.st.blind_spot = bs;
+      a.radio.set_blind_spot(bs);
+    }
+    if (ui_toggle(ui, r4b, L"应用增益", &ag)) {
+      a.st.app_gain = ag;
+      a.radio.set_app_gain(ag);
+    }
+    y += 28;
+
+    ui_text(dc, x, y, L"速率", 12, a.theme.dim);
+    const int bw = 62;
+    RECT b40{x + 40, y - 2, x + 40 + bw, y + 20}, b20{x + 44 + bw, y - 2, x + 44 + 2 * bw, y + 20};
+    if (ui_chip(ui, b40, L"40 MS/s", a.st.rate == 1)) {
+      a.st.rate = 1;
+      a.radio.set_rate(1);
+    }
+    if (ui_chip(ui, b20, L"20 MS/s", a.st.rate == 2)) {
+      a.st.rate = 2;
+      a.radio.set_rate(2);
+    }
+    y += 26;
+
+    ui_text(dc, x, y, L"双天线", 12, a.theme.dim);
+    const wchar_t *names[3] = {L"关", L"合并", L"择优"};
+    for (int i = 0; i < 3; i++) {
+      RECT r{x + 56 + i * 62, y - 2, x + 56 + i * 62 + 56, y + 20};
+      if (ui_chip(ui, r, names[i], a.st.diversity == i)) {
+        a.st.diversity = i;
+        a.radio.set_diversity(i);
+      }
+    }
+    y += 26;
+
+    RECT kinds{x, y, x + half, y + 24}, rec{x + half + 10, y, x + w, y + 24};
+    if (ui_chip(ui, kinds, a.st.kind == 0 ? L"模拟接收" : L"HDZero 接收", true)) {
+      a.st.kind = a.st.kind == 0 ? 1 : 0;
+      if (a.radio.open() && st.find("mode") && std::string(st.find("mode")->s()) == "watch") watch_now(a);
+    }
+    if (ui_button(ui, rec, L"录制 IQ 10s", false, a.radio.open())) {
+      a.radio.record(10.0, a.exe_dir + "\\rec\\iq");
+      say(a, L"正在录制 10 秒 IQ → rec\\iq.cs16");
+    }
+    y += 30;
+  }
+
+  y = section(dc, a.theme, x, y, w, L"频谱范围");
+  {
+    struct Span {
+      const wchar_t *label;
+      double lo, hi;
+    } spans[] = {{L"5.8G", 5645, 5945}, {L"全段", 5360, 5960}, {L"低段", 5320, 5640}};
+    const int bw = (w - 8) / 3;
+    for (int i = 0; i < 3; i++) {
+      RECT r{x + i * (bw + 4), y, x + i * (bw + 4) + bw, y + 24};
+      const bool active = std::fabs(a.st.span_lo - spans[i].lo) < 1 && std::fabs(a.st.span_hi - spans[i].hi) < 1;
+      if (ui_chip(ui, r, spans[i].label, active)) {
+        a.st.span_lo = spans[i].lo;
+        a.st.span_hi = spans[i].hi;
+        a.radio.want_spectrum(true, a.st.span_lo, a.st.span_hi);
+        if (a.page == 1) a.radio.sweep(a.st.span_lo, a.st.span_hi);
+      }
+    }
+    y += 30;
+  }
+  a.side_content = y - side.top + 12;
+  RestoreDC(dc, saved_dc);
+}
+
+// ---------------------------------------------------------------- frame
+
+void paint(App &a) {
+  RECT c = a.client;
+  const int w = c.right - c.left, h = c.bottom - c.top;
+  if (w <= 0 || h <= 0) return;
+  ensure_back(a, w, h);
+  HDC dc = a.back;
+  Ui &ui = a.ui;
+  ui.dc = dc;
+  ui.t = &a.theme;
+  ui.mx = a.mx_cache;
+  ui.my = a.my_cache;
+
+  ui_fill(dc, c, a.theme.bg);
+
+  // toolbar
+  RECT tb{0, 0, w, 44};
+  ui_fill(dc, tb, a.theme.panel);
+  RECT tbline{0, 43, w, 44};
+  ui_fill(dc, tbline, a.theme.line);
+  {
+    int x = 12;
+    const wchar_t *tabs[3] = {L"画面", L"频谱", L"日志"};
+    for (int i = 0; i < 3; i++) {
+      const int tw = 72;
+      RECT r{x, 7, x + tw, 37};
+      if (ui_button(ui, r, tabs[i], a.page == i, true, 14)) a.page = i;
+      x += tw + 6;
+    }
+    x += 12;
+    RECT sep{x - 12, 10, x - 11, 34};
+    ui_fill(dc, sep, a.theme.line);
+    if (ui_button(ui, RECT{x, 9, x + 96, 35}, L"扫描", false, a.radio.open())) scan_now(a);
+    x += 102;
+    if (ui_button(ui, RECT{x, 9, x + 96, 35}, L"守频", false, a.radio.open())) watch_now(a);
+    x += 108;
+
+    const js::Value st = a.radio.status();
+    std::wstring right = channel_name(a.st) + fmt(L"  %.0f MHz", channel_mhz(a.st));
+    if (a.radio.open() && st.find("mode")) {
+      right += L"   ";
+      right += ui_w(st.find("mode")->s());
+    }
+    const int tw = ui_text_w(dc, right, 13);
+    ui_text(dc, w - tw - 16, 15, right, 13, a.theme.text);
+  }
+
+  // content
+  RECT content{0, 44, w, h - 28};
+  RECT status{0, h - 28, w, h};
+  const int sidebar_w = std::clamp(w / 4, 348, 384);
+  RECT side{content.right - sidebar_w, content.top, content.right, content.bottom};
+  RECT page{content.left, content.top, side.left, content.bottom};
+
+  if (a.page == 0) paint_picture(a, dc, page);
+  else if (a.page == 1) paint_spectrum(a, dc, page);
+  else paint_log(a, dc, page);
+  paint_sidebar(a, dc, side);
+
+  // status bar
+  ui_fill(dc, status, a.theme.panel);
+  RECT sline{0, status.top, w, status.top + 1};
+  ui_fill(dc, sline, a.theme.line);
+  const js::Value st = a.radio.status();
+  std::wstring left = a.banner;
+  if (now_s() - a.banner_s > 6) left.clear();
+  if (left.empty()) {
+    if (!a.radio.error().empty()) {
+      left = ui_w(a.radio.error());
+    } else if (a.radio.opening()) {
+      left = L"正在打开适配器…";
+    } else if (!a.radio.open()) {
+      left = L"未连接：插上 RTL8812BU，用 Zadig 绑定 WinUSB，再点「打开适配器」";
+    } else {
+      left = L"就绪";
+    }
+  }
+  ui_text(dc, 12, status.top + 7, left, 12, a.radio.error().empty() ? a.theme.dim : a.theme.bad);
+
+  {
+    std::wstring right;
+    if (a.radio.open()) {
+      const int dropped = st.find("dropped") ? int(st.find("dropped")->d()) : 0;
+      const int decode_dropped = st.find("decode_dropped") ? int(st.find("decode_dropped")->d()) : 0;
+      right = fmt(L"帧率 %.1f fps   丢块 %d   解码丢 %d", a.fps, dropped, decode_dropped);
+    }
+    const int tw = ui_text_w(dc, right, 12);
+    ui_text(dc, w - tw - 12, status.top + 7, right, 12, a.theme.dim);
+  }
+
+  ui.has_click = false;
+  HDC win = GetDC(a.hwnd);
+  BitBlt(win, 0, 0, w, h, dc, 0, 0, SRCCOPY);
+  ReleaseDC(a.hwnd, win);
+}
+
+// ---------------------------------------------------------------- window
+
+LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+  App *a = reinterpret_cast<App *>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+  switch (msg) {
+    case WM_CREATE: {
+      CREATESTRUCTW *cs = reinterpret_cast<CREATESTRUCTW *>(lp);
+      SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(cs->lpCreateParams));
+      return 0;
+    }
+    case WM_GETMINMAXINFO: {
+      MINMAXINFO *mm = reinterpret_cast<MINMAXINFO *>(lp);
+      mm->ptMinTrackSize.x = 1040;
+      mm->ptMinTrackSize.y = 700;
+      return 0;
+    }
+    case WM_SIZE: {
+      if (a) GetClientRect(hwnd, &a->client);
+      InvalidateRect(hwnd, nullptr, FALSE);
+      return 0;
+    }
+    case WM_ERASEBKGND:
+      return 1;
+    case WM_PAINT: {
+      PAINTSTRUCT ps;
+      BeginPaint(hwnd, &ps);
+      if (a) {
+        GetClientRect(hwnd, &a->client);
+        paint(*a);
+      }
+      EndPaint(hwnd, &ps);
+      return 0;
+    }
+    case WM_MOUSEMOVE:
+      if (a) {
+        a->mx_cache = GET_X_LPARAM(lp);
+        a->my_cache = GET_Y_LPARAM(lp);
+        if (a->mouse_down) InvalidateRect(hwnd, nullptr, FALSE);
+      }
+      return 0;
+    case WM_LBUTTONDOWN:
+      if (a) {
+        a->mouse_down = true;
+        a->mx_cache = GET_X_LPARAM(lp);
+        a->my_cache = GET_Y_LPARAM(lp);
+        SetCapture(hwnd);
+      }
+      return 0;
+    case WM_LBUTTONUP:
+      if (a) {
+        a->mouse_down = false;
+        ReleaseCapture();
+        a->ui.has_click = true;
+        a->ui.click = POINT{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+        a->ui.drag_id = 0;
+        InvalidateRect(hwnd, nullptr, FALSE);
+      }
+      return 0;
+    case WM_MOUSEWHEEL: {
+      if (!a) return 0;
+      const int delta = GET_WHEEL_DELTA_WPARAM(wp);
+      POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+      ScreenToClient(hwnd, &pt);
+      const int sw = std::clamp(int(a->client.right - a->client.left) / 4, 348, 384);
+      if (pt.x >= a->client.right - sw) {
+        const int view = (a->client.bottom - 28) - 44;
+        const int maxs = std::max(0, a->side_content - view + 8);
+        a->side_scroll -= delta > 0 ? 56 : -56;
+        a->side_scroll = std::clamp(a->side_scroll, 0, maxs);
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return 0;
+      }
+      if (a->page == 2) {
+        a->log_scroll += delta > 0 ? -3 : 3;
+        if (a->log_scroll < 0) a->log_scroll = 0;
+        InvalidateRect(hwnd, nullptr, FALSE);
+      }
+      return 0;
+    }
+    case WM_TIMER: {
+      if (!a) return 0;
+      // frames
+      {
+        host::FrameBuffer &fb = a->radio.frames();
+        std::lock_guard<std::mutex> lk(fb.m);
+        if (fb.seq != a->drawn) InvalidateRect(hwnd, nullptr, FALSE);
+      }
+      // settings once the radio is up
+      if (a->radio.open() && !a->applied) {
+        apply_settings(*a);
+        a->applied = true;
+        say(*a, L"适配器就绪");
+      }
+      if (!a->radio.open() && a->applied) a->applied = false;
+      if (!a->radio.open() && a->page == 1) a->radio.want_spectrum(false, a->st.span_lo, a->st.span_hi);
+      if (a->page == 1 && a->radio.open()) a->radio.want_spectrum(true, a->st.span_lo, a->st.span_hi);
+      // fps
+      const double t = now_s();
+      if (t - a->fps_t0 >= 1.0) {
+        a->fps = a->fps_n / (t - a->fps_t0);
+        a->fps_n = 0;
+        a->fps_t0 = t;
+        InvalidateRect(hwnd, nullptr, FALSE);
+      }
+      return 0;
+    }
+    case WM_KEYDOWN: {
+      if (!a) return 0;
+      switch (wp) {
+        case VK_SPACE: scan_now(*a); break;
+        case VK_RETURN: watch_now(*a); break;
+        case VK_LEFT: a->st.channel = (a->st.channel + int(kp::fpv_channels().size()) - 1) % int(kp::fpv_channels().size()); if (a->radio.open()) watch_now(*a); break;
+        case VK_RIGHT: a->st.channel = (a->st.channel + 1) % int(kp::fpv_channels().size()); if (a->radio.open()) watch_now(*a); break;
+        case 'I': a->radio.idle(); say(*a, L"已空闲"); break;
+        case '1': a->page = 0; break;
+        case '2': a->page = 1; a->radio.want_spectrum(true, a->st.span_lo, a->st.span_hi); break;
+        case '3': a->page = 2; break;
+        default: break;
+      }
+      InvalidateRect(hwnd, nullptr, FALSE);
+      return 0;
+    }
+    case WM_CLOSE:
+      if (a) {
+        a->radio.close();
+        save_settings(a->st, a->exe_dir);
+      }
+      DestroyWindow(hwnd);
+      return 0;
+    case WM_DESTROY:
+      PostQuitMessage(0);
+      return 0;
+    default:
+      break;
+  }
+  return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+}  // namespace
+
+int APIENTRY wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int) {
+  // Per-monitor v2 so the layout is in device pixels on scaled displays;
+  // older Windows falls back to the system-DPI call.
+  if (auto setctx = reinterpret_cast<BOOL(WINAPI *)(HANDLE)>(GetProcAddress(
+          GetModuleHandleW(L"user32.dll"), "SetProcessDpiAwarenessContext")))
+    setctx(reinterpret_cast<HANDLE>(-4));
+  else
+    SetProcessDPIAware();
+  App app;
+  app.exe_dir = exe_dir();
+  CreateDirectoryW(ui_w(app.exe_dir + "\\rec").c_str(), nullptr);  // IQ recordings land here
+  load_settings(app.st, app.exe_dir);
+  app.page = app.st.page;
+
+  WNDCLASSEXW wc{};
+  wc.cbSize = sizeof wc;
+  wc.style = CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS;
+  wc.lpfnWndProc = wnd_proc;
+  wc.hInstance = inst;
+  wc.hCursor = LoadCursorW(nullptr, MAKEINTRESOURCEW(32512));  // IDC_ARROW
+  wc.hbrBackground = nullptr;
+  wc.lpszClassName = L"fpvDROIDWindow";
+  wc.hIcon = LoadIconW(nullptr, MAKEINTRESOURCEW(32512));  // IDI_APPLICATION
+  RegisterClassExW(&wc);
+
+  RECT work{};
+  SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
+  const int avail_w = work.right - work.left, avail_h = work.bottom - work.top;
+  RECT wr{0, 0, std::min(1240, avail_w - 40), std::min(920, avail_h - 40)};
+  AdjustWindowRect(&wr, WS_OVERLAPPEDWINDOW, FALSE);
+  const int win_w = wr.right - wr.left, win_h = wr.bottom - wr.top;
+  HWND hwnd = CreateWindowExW(0, L"fpvDROIDWindow", ui_w(kTitle).c_str(), WS_OVERLAPPEDWINDOW,
+                              work.left + std::max(0, (avail_w - win_w) / 2),
+                              work.top + std::max(0, (avail_h - win_h) / 2), win_w, win_h, nullptr,
+                              nullptr, inst, &app);
+  if (!hwnd) return 1;
+  app.hwnd = hwnd;
+  {
+    const std::wstring ico = ui_w(app.exe_dir + "\\assets\\fpvDROID.ico");
+    if (HICON h = reinterpret_cast<HICON>(
+            LoadImageW(nullptr, ico.c_str(), IMAGE_ICON, 0, 0, LR_LOADFROMFILE | LR_DEFAULTSIZE))) {
+      SendMessageW(hwnd, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(h));
+      SendMessageW(hwnd, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(h));
+    }
+  }
+  GetClientRect(hwnd, &app.client);
+  ShowWindow(hwnd, SW_SHOW);
+  UpdateWindow(hwnd);
+  SetTimer(hwnd, 1, 16, nullptr);
+
+  MSG msg;
+  while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+    TranslateMessage(&msg);
+    DispatchMessageW(&msg);
+  }
+  return int(msg.wParam);
+}

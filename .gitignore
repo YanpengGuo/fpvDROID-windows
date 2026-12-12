@@ -1,0 +1,18 @@
+# build output
+fpvdroid-win/build/
+fpvdroid-win/dist/*.pdb
+
+# runtime state written next to the exe
+fpvdroid-win/dist/fpvDROID.ini
+fpvdroid-win/dist/fpvDROID.log
+fpvdroid-win/dist/rec/*
+!fpvdroid-win/dist/rec/.keep
+
+# python
+__pycache__/
+*.pyc
+
+# editors
+.vs/
+*.user
+*.suo

@@ -1,0 +1,168 @@
+# fpvDROID for Windows
+
+把一支几十块钱的 **RTL8812BU** USB 无线网卡当成 SDR 用，在 Windows 上收 **5.8 GHz FPV 图传**：模拟（NTSC/PAL，彩色）和 **HDZero**（960×720 / 720p60 / 1080p30 / 窄带），带频谱仪、频道扫描和 OSD 叠加。
+
+这是 [Auburn/fpvDROID](https://github.com/Auburn/fpvDROID)（Android）的 **Windows 原生移植**：解码链（DSP + HDZero）、射频链（wifi-sdr + devourer + libusb）沿用上游，界面重写成 Win32 自绘窗口。**单个 exe，无运行库依赖，不装驱动框架、不需要 Python/Java。**
+
+![画面页](fpvdroid-win/dist/screenshots/1-picture.png)
+
+| 频谱 | 日志 |
+| --- | --- |
+| ![频谱页](fpvdroid-win/dist/screenshots/2-spectrum.png) | ![日志页](fpvdroid-win/dist/screenshots/3-log.png) |
+
+***
+
+## 1. 硬件要求
+
+| 项目 | 要求 |
+| --- | --- |
+| 网卡 | Realtek **RTL8812BU**（USB ID `0bda:b812`；TP-Link Archer T4U v3 / T3U 亦可） |
+| 接口 | **USB 3.0** 口 + USB3 线。插 USB2 口会自动降到 20 MS/s（模拟可用，HDZero 会掉帧） |
+| 天线 | 5.8 GHz 天线接在网卡的 **A 口**（第二根接 B 口可开双天线合并 / 择优） |
+| 系统 | Windows 10 1809 / Windows 11，x64 |
+
+> 只支持 8812BU/8822B 这一支。8812AU、8821CU、RTL-SDR 棒都不行。
+> 8812CU/8812EU（8822C）的代码路径也编进了 exe，但未在真机验证。
+
+## 2. 安装（三步）
+
+1. 把 `fpvDROID-win64.zip` 解压到一个固定目录，例如 `D:\fpvDROID\`（`assets\` 必须跟 exe 同级）。
+2. **把网卡驱动换成 WinUSB**（只需做一次）：插上网卡 → 下载 [Zadig](https://zadig.akeo.ie/) 并运行 → 菜单 `Options → List All Devices` → 下拉框选 **RTL8812BU**（有 `Interface 0` 子项就选它）→ 右边目标驱动选 **WinUSB** → 点 `Replace Driver`，等 10~30 秒。成功后设备会从「网络适配器」消失，出现在「通用串行总线设备」下。
+3. 双击 `fpvDROID.exe`，点右上角 **「打开适配器」**，等约 5 秒（要往芯片里灌固件）。
+
+打开成功后状态变成 `已连接 · 8822B · USB3`，点「扫描」或选频道 →「守频」就有画面了。
+
+## 3. 界面
+
+```
+┌ 画面 │ 频谱 │ 日志 ───── 扫描 守频 ─────────────── A1 5865 MHz ┐
+│                                        │ 适配器：打开 / OSD 字体 │
+│        视频画面（等比居中）             │ 模式：扫描 守频 空闲    │
+│        HUD：频道 频率 模式 SNR 锁定     │ 发现：扫到的图传，可点  │
+│                                        │ 频道：6 段 × 8 格       │
+│                                        │ 画面：梳状/平滑/分条    │
+│                                        │ 信号：增益 偏调 速率…   │
+└──────────────── 状态栏：提示 / 帧率 丢块 ─────────────────────┘
+```
+
+* **画面**：解码后的图像。没有信号时显示彩条占位 + 提示，不是黑屏。
+* **频谱**：噪声底以上的 dB 曲线、48 个频道刻度、检出的信号（DJI 橙 / HDZero 蓝 / 数字紫 / WiFi 绿）和当前扫描位置。
+* **日志**：射频与解码的实时日志（同时写 `fpvDROID.log`）。
+* **守频 vs 扫描**：守频锁定一个频率收图；扫描逐个频道探测，扫到的图传会出现在「发现」里，点一下即可守频。
+
+### 快捷键
+
+| 键 | 作用 |
+| --- | --- |
+| `Space` | 扫描 |
+| `Enter` | 守频（当前频道） |
+| `←` `→` | 上一个 / 下一个频道 |
+| `I` | 空闲（停止射频） |
+| `1` `2` `3` | 画面 / 频谱 / 日志 |
+
+设置（频道、模式、增益、速率、双天线、OSD 开关、频谱范围、当前页）退出时存进 `fpvDROID.ini`，下次自动恢复。
+
+### 信号面板里几个容易误解的开关
+
+* **增益**：默认「自动」；往右拉是手动设增益（dB），越大越灵敏也越容易过载。
+* **偏调**（offset tuning）：把本振挪开一点避免零中频直流，弱信号下更干净。
+* **盲点修复**：修补 8822B 的 LA 环在特定采样率下的固定空洞。
+* **应用增益**：对解码后的画面再做一次自动增益（模拟信号很暗时有用）。
+* **梳状滤波 / 平滑行 / 分条推送 / 隐藏撕裂**：画质后处理，默认「分条推送 + 隐藏撕裂」。
+* **录制 IQ 10s**：把原始 IQ 存到 `rec\iq.cs16`（16 bit 有符号、I/Q 交错），方便离线复现。
+
+## 4. 常见问题
+
+| 现象 | 原因 / 处理 |
+| --- | --- |
+| `没有检测到 0bda:8812/8821/8822 设备` | 网卡没插好、插在 USB2 口、或者线是充电线。换口换线。 |
+| `检测到 Realtek 无线芯片…但没有可用的 WinUSB 接口` | 驱动还是 Realtek 原厂驱动。按第 2 步用 Zadig 换成 WinUSB。 |
+| `设备被占用或没有权限` | 有别的程序（SDR 软件、虚拟机 USB 直通、Android 端程序）占着它。关掉再打开。 |
+| `固件上传超时` | 多为 USB2 口 / 劣质线。换 USB3 口和短线。 |
+| 打开成功但一直没画面 | 先「扫描」确认有信号；模拟图传选「模拟接收」，HDZero 选「HDZero 接收」；确认频率对得上（A1=5865 等）。 |
+| 画面卡顿、丢块数一直涨 | 降到 20 MS/s 试试，或换 USB3 口；HDZero 1080p30 对 USB3 带宽最敏感。 |
+| 提示找不到 OSD 字体 | `assets\osd\BTFL_000.bmp` 丢了；从压缩包里恢复即可。 |
+| 窗口在小屏上放不下 | 右侧栏可用滚轮上下滚动；窗口最小 1040×700。 |
+
+## 5. 频道表
+
+48 个频道，界面按 6 段 × 8 格排列，与 Betaflight / 图传的 Band-Channel 一致：
+
+| 段 | 频率 (MHz) |
+| --- | --- |
+| A (Boscam A) | 5865 5845 5825 5805 5785 5765 5745 5725 |
+| B (Boscam B) | 5733 5752 5771 5790 5809 5828 5847 5866 |
+| E (Boscam E) | 5705 5685 5665 5645 5885 5905 5925 5945 |
+| F (FatShark) | 5740 5760 5780 5800 5820 5840 5860 5880 |
+| R (Raceband) | 5658 5695 5732 5769 5806 5843 5880 5917 |
+| L (LowRace) | 5362 5399 5436 5473 5510 5547 5584 5621 |
+
+## 6. 从源码构建
+
+依赖只有两样：
+
+```powershell
+python --version                 # 3.8+（只用标准库）
+pip install ziglang              # 交叉编译工具链，会带 zig 0.13+ 的 Windows 版
+```
+
+NDK **不是必需**：仓库里的 `fpvdroid-win/prebuilt/fw/*.h` 已经是从上游 MIPS 汇编生成的固件头，直接复用。只有当你要改 `wifi-sdr/src/fw/*.S` 时才需要 Android NDK r16b 的 `mipsel-linux-android-as`（设 `ANDROID_NDK_HOME` 指向它，或放到 `tools/ndk/`）。
+
+```powershell
+python fpvdroid-win\build.py            # 全量：固件 → 库 → exe
+python fpvdroid-win\build.py --only dsp # 只编一组（fw libusb devourer wifi-sdr dsp radio app）
+python fpvdroid-win\build.py --clean    # 清空重建
+```
+
+产物 `fpvdroid-win\dist\fpvDROID.exe`（2.65 MB，`-static -mwindows`，无 DLL 依赖）。本仓库这一份：
+
+```
+fpvDROID.exe  2,782,208 bytes
+SHA256        DFBA7DCD84E8DB9D072EE7DC2E68A325BBA2F3ED14041AF3F38DF799C419223C
+```
+
+## 7. 仓库结构
+
+```
+fpvDROID-windows\
+  fpvdroid-win\            本次移植的工程
+    build.py               构建驱动：固件汇编、各层编译、链接
+    cmake_lite.py          读 devourer 的 CMakeLists，取源文件/宏（不依赖 cmake）
+    include\               手写的 libusb config.h + libusb-1.0/libusb.h
+    prebuilt\fw\           预生成的板载程序头（stream8822b.h / stream8822c.h）
+    src\                   Windows 外壳
+      app.cpp              窗口、工具栏、画面/频谱/日志、右侧面板、INI、快捷键
+      radio_host.cpp       把 kp::Radio 包成后台线程 + 帧缓冲 + 状态轮询
+      ui.cpp/.h            即时模式自绘控件（按钮/开关/滑条/chip）、雅黑字体缓存
+      json_lite.h          手写 JSON 解析（status_json / spectrum_json）
+    dist\                  可直接运行的目录（exe + assets + 截图）
+  third_party\
+    fpvDROID\              kepyur/fpvDROID 的 native 代码（钉在 3f0a1c1）+ patches\
+    wifi-sdr\              snokvist/wifi-sdr（钉在 6b70d22）
+      external\devourer\   OpenIPC/devourer（钉在 80f0284，只保留 8822B 编译到的 .c）
+    libusb\                libusb 1.0.28
+```
+
+## 8. 移植要点
+
+上游是 Android 工程（NDK + Gradle + JNI + POSIX 线程），这台机器上也没有 MSVC / CMake / make。做法是**不改上游源码**，用一个 Python 构建脚本 + zig 交叉编译到 `x86_64-windows-gnu`，把三处平台相关的地方在生成期处理掉：
+
+1. **板载 MIPS 固件**：wifi-sdr 的 `stream8822b.S` 用 MIPS16e2 指令（`lui rX,imm`、32 位 `li`），而能拿到的 binutils 2.25 汇编器不认（LLVM 也没有 MIPS16 汇编器）。`build.py` 里的 `e1_downgrade()` 把 `lui` 展开成 `li + sll 16`、把 `LI32` 宏改成低寄存器可用序列，再用 `mipsel-linux-android-as` 汇编、`objcopy -O binary` 出字节数组；常量拼接已用 `objdump` 逐条核对（`li s0,32800; sll s0,16; addiu s0,4096` = 0x80201000）。
+2. **radio 层的 `thread_placement.cpp`**：整文件是 POSIX（`pthread.h` / `sched.h` / `getpriority` / `gettid`），编译时生成一份补丁副本，`boost_thread` 换成 `SetThreadPriority(THREAD_PRIORITY_TIME_CRITICAL)`。
+3. **libusb**：`libusbi.h` 无条件 `#include <config.h>`，MinGW 下要自己提供 `include/config.h`（`PLATFORM_WINDOWS`、`ENABLE_LOGGING`、`PRINTF_FORMAT` 等），且必须排在 `libusb/msvc` 之前，否则会命中 msvc 那个只会 `#error` 的守卫头。
+
+界面部分是新写的 Win32 自绘（per-monitor v2 DPI、1240×920 居中、侧栏可滚动、雅黑字体缓存、GDI+ 无关），另外补了 `probe_rtl()`：用 libusb 枚举 `0bda:8812/8813/8814/8821/8822`，把 `LIBUSB_ERROR_NOT_SUPPORTED` 区分成「有芯片但没 WinUSB 驱动」和「根本没插设备」两种提示。
+
+## 9. 已知限制
+
+* **没有真机验收**：作者手上没有 8812BU，验证到「全程构建通过 + 程序运行 + libusb 真实枚举总线 + 无设备时给出正确诊断」这一层。插上真网卡第一次跑请留意日志页，欢迎提 issue 反馈。
+* **固件是源码级降级产物**：与官方 mips16e2 汇编出来的字节可能不同（常量拼接已核对），射频行为需实测确认。
+* 只做了 8822B 主线；8822C/8822E 未验证。
+* 没有录制视频文件（只存 IQ）；没有 AV 输出 / 眼镜模式；没有多网卡同时收。
+
+## 10. 许可与来源
+
+* 上游：[Auburn/fpvDROID](https://github.com/Auburn/fpvDROID)（fork 自 [kepyur](https://github.com/gilankpam/kepyur)）、[snokvist/wifi-sdr](https://github.com/snokvist/wifi-sdr)、[OpenIPC/devourer](https://github.com/OpenIPC/devourer)、[libusb](https://libusb.info/)。
+* **devourer 是 GPLv2**，本 exe 静态链接了它，因此本仓库的 Windows 外壳与构建脚本同样以 **GPL-2.0** 发布（见 `LICENSE`），并在这里提供完整对应源码。
+* libusb 是 LGPL-2.1（静态链接），`third_party/libusb/COPYING` 为其许可证；如需替换该库，改 `build.py` 里的 libusb 源清单重新链接即可。
+* 收 FPV 图传请遵守当地无线电法规；本程序只接收，不发射。
