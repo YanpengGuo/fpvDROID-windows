@@ -75,6 +75,11 @@ RadioHost::RadioHost() {
     _sink_set = true;
     std::string path = "fpvDROID.log";
     g_logf = std::fopen(path.c_str(), "a");
+    // devourer (the chip driver) logs to stderr, and this is a -mwindows build:
+    // with no console, every one of those lines — including the exact reason a
+    // CreateRadio/bring-up failed — would be written nowhere. Point stderr at
+    // the same log so a user's fpvDROID.log is self-explanatory.
+    std::freopen(path.c_str(), "a", stderr);
     kp::set_log_sink(&sink_trampoline);
   }
   _poll = std::thread([this] { poller(); });
@@ -142,6 +147,9 @@ std::string explain_open_error(const std::string &what) {
     return "固件上传超时：多为 USB2 口或线材问题，换 USB3 口/短线重试。";
   if (has("PIPE") || has("OVERFLOW"))
     return "USB 传输错误：拔插一次适配器；若反复出现，改用 USB3 口或带供电的 HUB。";
+  if (has("CreateRadio"))
+    return "适配器已连上，但驱动拒绝为它建立通道：芯片型号不在当前版本的支持里，或适配器被另一个"
+           "程序占用。fpvDROID.log 里紧跟着的 devourer 行会写明原因（未编译支持 / 芯片 ID / 占用锁）。";
   return what;
 }
 

@@ -113,6 +113,13 @@ def devourer_config():
         "WIN32": "ON", "UNIX": "OFF", "APPLE": "OFF", "ANDROID": "OFF", "MSVC": "OFF",
         "CMAKE_CXX_COMPILER_ID": "Clang", "CMAKE_SYSTEM_NAME": "Windows",
         "DEVOURER_JAGUAR1": "OFF", "DEVOURER_8814": "OFF",
+        # CMake derives these umbrellas from the chip variants ("Convenience: the
+        # shared ... HAL compiles when either ..."), and an umbrella gates BOTH the
+        # shared HAL sources and DEVOURER_HAVE_JAGUAR2 - the define that
+        # WiFiDriver::CreateRadio tests. Pass them explicitly: without
+        # DEVOURER_JAGUAR2 a real 8822B is identified by chip-id 0x0a and then
+        # refused with "Jaguar2 support not compiled in".
+        "DEVOURER_JAGUAR2": "ON", "DEVOURER_JAGUAR3": "OFF", "DEVOURER_KESTREL": "OFF",
         "DEVOURER_JAGUAR2_8822B": "ON", "DEVOURER_JAGUAR2_8821C": "OFF",
         "DEVOURER_JAGUAR3_8822C": "OFF", "DEVOURER_JAGUAR3_8822E": "OFF",
         "DEVOURER_8733B": "OFF", "DEVOURER_KESTREL_8852B": "OFF",
@@ -120,9 +127,6 @@ def devourer_config():
         "DEVOURER_PCIE": "OFF", "DEVOURER_LOG_MAX_LEVEL": "",
     }
     cfg = cmake_lite.read(os.path.join(DEV, "CMakeLists.txt"), opts)
-    # the shared Jaguar2 HAL compiles when either 8822B or 8821C is on
-    cfg["sources"] += [s for s in cmake_lite.read(os.path.join(DEV, "CMakeLists.txt"),
-                                                  dict(opts, DEVOURER_JAGUAR2_8821C="ON"))["sources"]]
     seen, srcs = set(), []
     for s in cfg["sources"]:
         p = os.path.join(DEV, s)

@@ -79,6 +79,7 @@
 | `检测到 Realtek 无线芯片…但没有可用的 WinUSB 接口` | 驱动还是 Realtek 原厂驱动。按第 2 步用 Zadig 换成 WinUSB。 |
 | `设备被占用或没有权限` | 有别的程序（SDR 软件、虚拟机 USB 直通、Android 端程序）占着它。关掉再打开。 |
 | `固件上传超时` | 多为 USB2 口 / 劣质线。换 USB3 口和短线。 |
+| `适配器已连上，但驱动拒绝为它建立通道` | 芯片型号不在当前版本的支持里，或被别的程序占着。`fpvDROID.log` 里紧跟着的 `devourer [...]` 行会写明具体原因。v1.0.1 已修掉 8822B 被判「未编译支持」的问题。 |
 | 打开成功但一直没画面 | 先「扫描」确认有信号；模拟图传选「模拟接收」，HDZero 选「HDZero 接收」；确认频率对得上（A1=5865 等）。 |
 | 画面卡顿、丢块数一直涨 | 降到 20 MS/s 试试，或换 USB3 口；HDZero 1080p30 对 USB3 带宽最敏感。 |
 | 提示找不到 OSD 字体 | `assets\osd\BTFL_000.bmp` 丢了；从压缩包里恢复即可。 |
@@ -117,8 +118,8 @@ python fpvdroid-win\build.py --clean    # 清空重建
 产物 `fpvdroid-win\dist\fpvDROID.exe`（2.65 MB，`-static -mwindows`，无 DLL 依赖）。本仓库这一份：
 
 ```
-fpvDROID.exe  2,782,208 bytes
-SHA256        DFBA7DCD84E8DB9D072EE7DC2E68A325BBA2F3ED14041AF3F38DF799C419223C
+fpvDROID.exe  2,792,448 bytes
+SHA256        2A25E4B9E123EC60928DB8EDFDF710A0AB496426233507EDF8C677A3599F7F56
 ```
 
 ## 7. 仓库结构
@@ -151,16 +152,30 @@ fpvDROID-windows\
 2. **radio 层的 `thread_placement.cpp`**：整文件是 POSIX（`pthread.h` / `sched.h` / `getpriority` / `gettid`），编译时生成一份补丁副本，`boost_thread` 换成 `SetThreadPriority(THREAD_PRIORITY_TIME_CRITICAL)`。
 3. **libusb**：`libusbi.h` 无条件 `#include <config.h>`，MinGW 下要自己提供 `include/config.h`（`PLATFORM_WINDOWS`、`ENABLE_LOGGING`、`PRINTF_FORMAT` 等），且必须排在 `libusb/msvc` 之前，否则会命中 msvc 那个只会 `#error` 的守卫头。
 
+4. **devourer 的 CMake 派生开关**：`DEVOURER_JAGUAR2`（共享 Jaguar2 HAL）不是 `option()`，而是 CMakeLists 里由 `DEVOURER_JAGUAR2_8822B OR _8821C` 推导出来的 `set()`；只传芯片级开关时，`cmake_lite` 读不到这条推导，共享 HAL 的源文件与 `DEVOURER_HAVE_JAGUAR2` 一起丢失——现象是芯片 ID 认出 0x0a 却被 `CreateRadio` 判「Jaguar2 support not compiled in」并返回空指针，界面只显示 `CreateRadio failed`。`build.py` 现在三个 umbrella（JAGUAR2 / JAGUAR3 / KESTREL）都显式传值。
+
 界面部分是新写的 Win32 自绘（per-monitor v2 DPI、1240×920 居中、侧栏可滚动、雅黑字体缓存、GDI+ 无关），另外补了 `probe_rtl()`：用 libusb 枚举 `0bda:8812/8813/8814/8821/8822`，把 `LIBUSB_ERROR_NOT_SUPPORTED` 区分成「有芯片但没 WinUSB 驱动」和「根本没插设备」两种提示。
 
 ## 9. 已知限制
 
-* **没有真机验收**：作者手上没有 8812BU，验证到「全程构建通过 + 程序运行 + libusb 真实枚举总线 + 无设备时给出正确诊断」这一层。插上真网卡第一次跑请留意日志页，欢迎提 issue 反馈。
+* **真机已验收（v1.0.1）**：在 `0bda:b812`（8822B cut=3，UMC，2T2R）上跑通：固件下发 2768 条表命令、IQK 通过、RX 使能、状态栏 `已连接 · RTL8822B`、频谱页扫掠正常。该机上网卡插在 USB2 口（协商 480 Mbit/s），连续速率被限到 5 MS/s，所以只验到「能开、能扫、能画界面」；要出 40 MS/s 的图传画面必须插 USB3 口。
 * **固件是源码级降级产物**：与官方 mips16e2 汇编出来的字节可能不同（常量拼接已核对），射频行为需实测确认。
 * 只做了 8822B 主线；8822C/8822E 未验证。
 * 没有录制视频文件（只存 IQ）；没有 AV 输出 / 眼镜模式；没有多网卡同时收。
 
-## 10. 许可与来源
+## 10. 变更记录
+
+### v1.0.1（2026-12-12）
+
+* 修：真 8822B 打开失败（`CreateRadio failed`）。根因是构建脚本漏传 devourer 的 `DEVOURER_JAGUAR2` umbrella 开关，共享 Jaguar2 HAL 未被编译，芯片被误判为「不支持」。
+* 改：`-mwindows` 程序没有 stderr，devourer 的诊断行原本全部丢弃；现在把 stderr 重定向进 `fpvDROID.log`，失败时日志里有完整原因（锁 / 芯片 ID / 固件步骤）。
+* 改：`CreateRadio failed` 现在有中文解释，不再原样回显英文。
+
+### v1.0.0（2026-12-12）
+
+* 首个可运行版本：Windows 原生移植、单 exe、模拟 + HDZero + 频谱仪。
+
+## 11. 许可与来源
 
 * 上游：[Auburn/fpvDROID](https://github.com/Auburn/fpvDROID)（fork 自 [kepyur](https://github.com/gilankpam/kepyur)）、[snokvist/wifi-sdr](https://github.com/snokvist/wifi-sdr)、[OpenIPC/devourer](https://github.com/OpenIPC/devourer)、[libusb](https://libusb.info/)。
 * **devourer 是 GPLv2**，本 exe 静态链接了它，因此本仓库的 Windows 外壳与构建脚本同样以 **GPL-2.0** 发布（见 `LICENSE`），并在这里提供完整对应源码。
