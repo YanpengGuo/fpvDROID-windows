@@ -19,7 +19,7 @@ namespace kp {
 class Steps {
 public:
   static constexpr int kSettleBanks = 40;  // ~8 ms after a retune
-  static constexpr int kRestarts = 8;
+  static constexpr int kRestarts = 20;
 
   // A plan from its first step, each step's capture `need` samples to begin with (plan: at least one step).
   void start(std::vector<double> plan, size_t need);

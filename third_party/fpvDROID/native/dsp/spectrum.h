@@ -162,6 +162,12 @@ struct VideoCheck {
   const char *std_name = "?";
   float lock = 0;  // locked fraction of lines at the end
   float dev_mhz = 0;  // sync tip to white estimate
+  // What a scan step's short capture says even when the lock has had no time to settle (150 ms, cold, on a link
+  // that drops banks and re-phases its grid): a standard's line rate was found, and how much it found.
+  bool lined = false;               // a standard's line period is tracked at this offset
+  double line_us = 0;               // that period
+  uint64_t lines = 0, fields = 0, acquisitions = 0;
+  float sync_snr = 0;
 };
 VideoCheck check_video(const cf *x, size_t n, double fs, double offset_hz);
 

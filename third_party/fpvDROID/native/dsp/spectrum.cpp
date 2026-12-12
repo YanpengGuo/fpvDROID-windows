@@ -321,6 +321,15 @@ VideoCheck check_video(const cf *x, size_t n, double fs, double offset_hz) {
   r.std_name = s.std_name;
   r.lock = s.lock_recent;
   r.dev_mhz = 3.5f * (s.blank - s.tip);
+  r.line_us = s.line_us;
+  r.lines = s.lines;
+  r.fields = s.fields;
+  r.acquisitions = s.acquisitions;
+  r.sync_snr = s.sync_snr;
+  // A capture this short is a few fields from cold, and a link that drops banks re-phases its grid, so the lock
+  // never settles (lock_recent stays near 0). The line period is another matter: it is found on the first field and
+  // held from there, and 63.556 us (NTSC) or 64.0 us (PAL) is not what noise or an OFDM carrier gives.
+  r.lined = s.acquisitions > 0 && s.std_field_hz > 40.0 && s.lines > 60 && s.line_us > 50.0 && s.line_us < 80.0;
   return r;
 }
 

@@ -22,7 +22,7 @@ int64_t now_ms() {
 }
 
 namespace {
-constexpr double kCapture = 0.09;    // s of IQ per scan step (60 ms acquisition + ~300 lines)
+constexpr double kCapture = 0.15;    // s of IQ per scan step (its sync check: 150 ms, ~2300 lines)
 constexpr double kPsdSpan = 0.012;   // s of it for the spectrum
 constexpr int64_t kSnrEveryMs = 500;  // live SNR while watching (~2 % of a core at 20 MS/s)
 constexpr double kSnrSpan = 8e6;      // +- span the BW20 RX filter passes flat (-3 dB at ~9.2 MHz)
@@ -899,9 +899,17 @@ void Radio::scan_step_done() {
   for (const auto &h : humps) {
     const auto vc = check_video(x.data(), x.size(), kFs, h.offset_hz);
     const double mhz = (centre + h.offset_hz) / 1e6;
-    KP_LOGI("scan: %.1f MHz hump %+.2f MHz (%.1f MHz wide, %.1f dB) -> %s %s lock %.2f", centre / 1e6,
-            h.offset_hz / 1e6, h.width_hz / 1e6, h.snr_db, vc.video ? "VIDEO" : "no video", vc.std_name, vc.lock);
-    if (!vc.video) continue;
+    // A hump the width of an analog video signal whose capture found a standard's line rate is one, even where the
+    // lock had no time to settle: a scan step's capture is a few fields, cold, and on a link that drops banks its
+    // grid re-phases instead of locking. Without this a VTX that watches perfectly is never listed as found.
+    const bool wide = h.width_hz > 3e6 && h.width_hz < 14e6 && h.snr_db >= 6.f;
+    const bool video = vc.video || (vc.lined && wide);
+    KP_LOGI("scan: %.1f MHz hump %+.2f MHz (%.1f MHz wide, %.1f dB) -> %s %s lock %.2f (%zu smp, %llu acq %llu lines "
+            "%llu fld, line %.2f us, sync snr %.1f)",
+            centre / 1e6, h.offset_hz / 1e6, h.width_hz / 1e6, h.snr_db, video ? "VIDEO" : "no video", vc.std_name,
+            vc.lock, x.size(), (unsigned long long)vc.acquisitions, (unsigned long long)vc.lines,
+            (unsigned long long)vc.fields, vc.line_us, vc.sync_snr);
+    if (!video) continue;
     Pilot pl;
     pl.mhz = mhz;
     const auto *ch = nearest_channel(mhz);

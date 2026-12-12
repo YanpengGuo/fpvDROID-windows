@@ -83,6 +83,7 @@ struct App {
   bool autostart = false;   // --open: press "open adapter" once the window is up
   double autowatch = 0.0;   // --watch <MHz>: tune there as soon as the radio is open
   bool autotest = false;    // --test: run the synthetic stream test once the radio is open
+  bool autoscan = false;    // --scan: scan once the radio is open and its settings are applied
   std::string exe_dir;
 
   js::Value status;
@@ -984,6 +985,10 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         say(*a, L"适配器就绪");
       }
       if (!a->radio.open() && a->applied) a->applied = false;
+      if (a->autoscan && a->radio.open() && a->applied) {
+        a->autoscan = false;
+        scan_now(*a);
+      }
       if (!a->radio.open() && a->page == 1) a->radio.want_spectrum(false, a->st.span_lo, a->st.span_hi);
       if (a->page == 1 && a->radio.open()) a->radio.want_spectrum(true, a->st.span_lo, a->st.span_hi);
       // fps
@@ -1036,6 +1041,7 @@ int APIENTRY wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int) {
   const bool want_open = cmdline.find(L"--open") != std::wstring::npos;
   double want_watch = 0.0;  // --watch <MHz>
   const bool want_test = cmdline.find(L"--test") != std::wstring::npos;
+  const bool want_scan = cmdline.find(L"--scan") != std::wstring::npos;
   if (const size_t at = cmdline.find(L"--watch"); at != std::wstring::npos) {
     const wchar_t *p = cmdline.c_str() + at + 7;
     wchar_t *end = nullptr;
@@ -1057,6 +1063,7 @@ int APIENTRY wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int) {
   app.autostart = want_open;
   app.autowatch = want_watch;
   app.autotest = want_test;
+  app.autoscan = want_scan;
 
   WNDCLASSEXW wc{};
   wc.cbSize = sizeof wc;
