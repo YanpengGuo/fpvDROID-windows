@@ -17,7 +17,7 @@
 | 项目 | 要求 |
 | --- | --- |
 | 网卡 | Realtek **RTL8812BU**（USB ID `0bda:b812`；TP-Link Archer T4U v3 / T3U 亦可） |
-| 接口 | **USB 3.0** 口 + USB3 线。插 USB2 口会自动降到 20 MS/s（模拟可用，HDZero 会掉帧） |
+| 接口 | **USB 3.0 口 + USB3 线**。网卡冷插时以 USB2 枚举，程序打开适配器时会自动把它切到 USB3（`PAD_CTRL2` 的 `USB23_SW_MODE`），切完设备会重新枚举一次；口或线不支持 SuperSpeed 时切不过去，退回 5 MS/s（模拟勉强能看，HDZero 掉帧） |
 | 天线 | 5.8 GHz 天线接在网卡的 **A 口**（第二根接 B 口可开双天线合并 / 择优） |
 | 系统 | Windows 10 1809 / Windows 11，x64 |
 
@@ -27,7 +27,11 @@
 ## 2. 安装（三步）
 
 1. 把 `fpvDROID-win64.zip` 解压到一个固定目录，例如 `D:\fpvDROID\`（`assets\` 必须跟 exe 同级）。
-2. **把网卡驱动换成 WinUSB**（只需做一次）：插上网卡 → 下载 [Zadig](https://zadig.akeo.ie/) 并运行 → 菜单 `Options → List All Devices` → 下拉框选 **RTL8812BU**（有 `Interface 0` 子项就选它）→ 右边目标驱动选 **WinUSB** → 点 `Replace Driver`，等 10~30 秒。成功后设备会从「网络适配器」消失，出现在「通用串行总线设备」下。
+2. **把网卡驱动换成 WinUSB**（只需做一次），两种办法任选：
+   * 双击随包的 **`修复驱动.bat`**：自动在 `C:\Windows\INF\oem*.inf` 里找带 `VID_0BDA&PID_B812` 的 WinUSB 包，提权重绑，结果显示在控制台并写进 `tools\driver-fix.log`。
+   * 或手动用 [Zadig](https://zadig.akeo.ie/)：`Options → List All Devices` → 选 **RTL8812BU**（有 `Interface 0` 子项就选它）→ 目标驱动 **WinUSB** → `Replace Driver`，等 10~30 秒。
+   
+   成功后设备会从「网络适配器」消失，出现在「通用串行总线设备」下。
 3. 双击 `fpvDROID.exe`，点右上角 **「打开适配器」**，等约 5 秒（要往芯片里灌固件）。
 
 打开成功后状态变成 `已连接 · 8822B · USB3`，点「扫描」或选频道 →「守频」就有画面了。
@@ -80,6 +84,9 @@
 | `设备被占用或没有权限` | 有别的程序（SDR 软件、虚拟机 USB 直通、Android 端程序）占着它。关掉再打开。 |
 | `固件上传超时` | 多为 USB2 口 / 劣质线。换 USB3 口和短线。 |
 | `适配器已连上，但驱动拒绝为它建立通道` | 芯片型号不在当前版本的支持里，或被别的程序占着。`fpvDROID.log` 里紧跟着的 `devourer [...]` 行会写明具体原因。v1.0.1 已修掉 8822B 被判「未编译支持」的问题。 |
+| USB 口明明是 3.0，设备却是 2.0（480 Mbit/s） | 8812BU 冷插默认以 USB2 枚举，这是芯片行为不是接口问题：切 USB3 要驱动写 `PAD_CTRL2` 的 `USB23_SW_MODE`，Windows 上没人替你做。v1.0.2 起程序在打开适配器时自动切换，日志出现 `Running USB bus at 5000MBit/s` 才算切成。切不过去就是口不是真 USB3、或线缺 SS 线对。 |
+| 切完 USB3 后报「设备被占用」，或驱动又变回 `netrtlwlanu.inf` | 切模式会让设备重新枚举一次，Windows 会重新给设备排名，Realtek 自带网卡驱动常常抢赢（我们的 WinUSB 包是 2012 年的，它 2019 年）。双击 **`修复驱动.bat`** 绑回 WinUSB，再点一次「打开适配器」即可。 |
+| USB3 下频谱扫不完、日志刷 `short (3 of 4 parts)` / `stray bank` / `dropped` | 这是芯片 C2H 在**某些 xHCI 控制器**上楔死的已知问题（上游实测同理，同一台机上只有个别口是好的）。换机器上另一个 USB3 口（优先直连 CPU 的 Type-C / 雷电口），或外接 PCIe USB3 卡；换到好口后 `fpvDROID.log` 里不该再刷这些行。 |
 | 打开成功但一直没画面 | 先「扫描」确认有信号；模拟图传选「模拟接收」，HDZero 选「HDZero 接收」；确认频率对得上（A1=5865 等）。 |
 | 画面卡顿、丢块数一直涨 | 降到 20 MS/s 试试，或换 USB3 口；HDZero 1080p30 对 USB3 带宽最敏感。 |
 | 提示找不到 OSD 字体 | `assets\osd\BTFL_000.bmp` 丢了；从压缩包里恢复即可。 |
@@ -158,12 +165,19 @@ fpvDROID-windows\
 
 ## 9. 已知限制
 
-* **真机已验收（v1.0.1）**：在 `0bda:b812`（8822B cut=3，UMC，2T2R）上跑通：固件下发 2768 条表命令、IQK 通过、RX 使能、状态栏 `已连接 · RTL8822B`、频谱页扫掠正常。该机上网卡插在 USB2 口（协商 480 Mbit/s），连续速率被限到 5 MS/s，所以只验到「能开、能扫、能画界面」；要出 40 MS/s 的图传画面必须插 USB3 口。
+* **真机已验收（v1.0.2）**：在 `0bda:b812`（8822B cut=3，UMC，2T2R）上跑通固件下发、IQK、RX 使能，状态栏 `已连接 · RTL8822B`；`fpvDROID.log` 有 `Running USB bus at 5000MBit/s` 与 `RTL8822B, USB 3, fastest continuous rate 40.0 MS/s`，即链路真的到了 USB3 / 40 MS/s。
+* **C2H 楔死（host 相关，未解决）**：该验收机在 USB3 下仍刷 `short (3 of 4 parts)` / `stray bank`（长度错、内容全 0），频次约每秒数十到数百块，频谱一遍都扫不完。上游 `HANDOVER.md` 记载同一现象只出现在特定的 xHCI 控制器上（同一台机换口即好）。**这不是 fpvDROID 的软件 bug，也不是 USB 口速率没协商上**，换口 / 换控制器是当前唯一验证过的解法。
 * **固件是源码级降级产物**：与官方 mips16e2 汇编出来的字节可能不同（常量拼接已核对），射频行为需实测确认。
 * 只做了 8822B 主线；8822C/8822E 未验证。
 * 没有录制视频文件（只存 IQ）；没有 AV 输出 / 眼镜模式；没有多网卡同时收。
 
 ## 10. 变更记录
+
+### v1.0.2（2026-12-12）
+
+* 加：**打开适配器时自动把 8812BU 从 USB2 切到 USB3**（`ensure_superspeed()`，等设备以 SuperSpeed 重新枚举，最多 5 秒）；已经是 USB3 就只记一行日志。日志新增 `usb:` 前缀的切换过程。
+* 加：`修复驱动.bat` / `tools\fix-driver.ps1` —— 切模式后 Windows 常把设备交给 Realtek 网卡驱动，双击一键绑回 WinUSB，结果写 `tools\driver-fix.log`。
+* 改：`连接失败（LIBUSB_ERROR_NOT_SUPPORTED）` 的中文提示直接指向 `修复驱动.bat`。
 
 ### v1.0.1（2026-12-12）
 

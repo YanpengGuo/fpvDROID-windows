@@ -6,6 +6,7 @@ fpvdroid-win/dist/*.pdb
 fpvdroid-win/dist/fpvDROID.ini
 fpvdroid-win/dist/fpvDROID.log
 fpvdroid-win/dist/rec/*
+fpvdroid-win/dist/tools/driver-fix.log
 !fpvdroid-win/dist/rec/.keep
 
 # python

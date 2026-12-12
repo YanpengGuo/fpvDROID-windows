@@ -357,7 +357,10 @@ def main():
         objs += o
         bad += b
 
-    app_inc = dsp_inc + dev_flags + ["-I", os.path.join(FPD, "radio"), "-I", os.path.join(HERE, "src")]
+    # WSDR/src for usbmode.h: the shell performs the 8822B USB 2 -> USB 3 switch
+    # itself at open time (nothing else on Windows does it under WinUSB).
+    app_inc = dsp_inc + dev_flags + ["-I", os.path.join(FPD, "radio"), "-I", os.path.join(HERE, "src"),
+                                     "-I", os.path.join(WSDR, "src")]
     if want("app"):
         o, b = build("app", sources_under([os.path.join(HERE, "src")]), app_inc)
         objs += o

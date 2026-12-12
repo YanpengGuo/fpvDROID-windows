@@ -9,6 +9,9 @@
 #include "diversity.h"
 #include "log.h"
 #include "radio.h"
+// wifi-sdr's USB 2 -> USB 3 switch (register writes only), the same one rtw88
+// performs at probe time.
+#include "usbmode.h"
 
 #include <libusb-1.0/libusb.h>
 
@@ -126,8 +129,85 @@ std::string probe_rtl() {
   if (found)
     return "检测到 Realtek 无线芯片（" + ids +
            "），但它没有可用的 WinUSB 接口。用 Zadig 选中它、把驱动替换为 WinUSB，再点"
-           "「打开适配器」。";
+           "「打开适配器」。如果程序刚把适配器从 USB 2 切到 USB 3（或你刚重新插过），Windows 有可能又把"
+           "Realtek 自带的网卡驱动挂上去——运行随附的「修复驱动.bat」（右键以管理员身份运行）把 WinUSB"
+           "绑回来，再点一次「打开适配器」。";
   return "没有检测到 0bda:8812/8821/8822 设备。确认适配器已插好、换一个 USB3 口、必要时换短线。";
+}
+
+namespace {
+struct RtlInfo {
+  bool found = false;
+  uint16_t pid = 0;
+  int bus = 0;
+  int speed = 0;
+  std::string port;
+};
+
+std::string port_path_of(libusb_device *d) {
+  uint8_t p[8];
+  const int n = libusb_get_port_numbers(d, p, sizeof p);
+  std::string s;
+  for (int i = 0; i < n; i++) s += (i ? "." : "") + std::to_string(p[i]);
+  return s;
+}
+
+RtlInfo find_rtl() {
+  RtlInfo out;
+  libusb_context *ctx = nullptr;
+  if (libusb_init(&ctx) != 0) return out;
+  libusb_device **list = nullptr;
+  const ssize_t n = libusb_get_device_list(ctx, &list);
+  for (ssize_t i = 0; i < n; i++) {
+    libusb_device_descriptor d{};
+    if (libusb_get_device_descriptor(list[i], &d) != 0) continue;
+    if (d.idVendor != 0x0bda || d.idProduct != 0xb812) continue;
+    out.found = true;
+    out.pid = d.idProduct;
+    out.bus = libusb_get_bus_number(list[i]);
+    out.speed = libusb_get_device_speed(list[i]);
+    out.port = port_path_of(list[i]);
+    break;
+  }
+  if (list) libusb_free_device_list(list, 1);
+  libusb_exit(ctx);
+  return out;
+}
+}  // namespace
+
+// The 8812BU comes up on USB 2 even when it is plugged into a USB 3 port: the
+// chip powers up with USB23_SW_MODE = USB 2 and only Realtek's driver flips it
+// (rtw88 does it at probe; the vendor Windows driver does it too). We talk to
+// the chip through WinUSB, so nobody performs that switch and a 5 Gbit/s link
+// sits at 480 Mbit/s — devourer then caps continuous streaming at 5 MS/s, which
+// is too slow for a video link. Flip it here, exactly as the Linux side does.
+bool ensure_superspeed() {
+  const RtlInfo a = find_rtl();
+  if (!a.found) return false;  // devourer reports the missing adapter itself
+  if (a.speed >= LIBUSB_SPEED_SUPER) {
+    KP_LOGI("usb: adapter already on USB 3 (5 Gbit/s)");
+    return true;
+  }
+  KP_LOGI("usb: adapter is on USB 2 (480 Mbit/s, port %s) - switching it to USB 3", a.port.c_str());
+  std::string detail;
+  const wsdr::Usb3Switch r = wsdr::request_usb3(a.pid, a.bus, a.port, &detail, false);
+  KP_LOGI("usb: switch request -> %s %s", wsdr::usb3_switch_name(r), detail.c_str());
+  if (r == wsdr::Usb3Switch::AlreadyTried) {
+    KP_LOGW("usb: a switch was already attempted since power-up (port or cable without USB 3 lanes?)");
+    return false;
+  }
+  if (r != wsdr::Usb3Switch::Requested) return false;
+  // The device disconnects and re-enumerates as a SuperSpeed device.
+  for (int i = 0; i < 20; i++) {
+    Sleep(250);
+    const RtlInfo b = find_rtl();
+    if (b.found && b.speed >= LIBUSB_SPEED_SUPER) {
+      KP_LOGI("usb: now on USB 3 (5 Gbit/s) - continuous rate up to 40 MS/s");
+      return true;
+    }
+  }
+  KP_LOGW("usb: still on USB 2 after the switch - using the USB 2 rate (5 MS/s)");
+  return false;
 }
 
 // libusb's codes are accurate but opaque; say what to do about them.
@@ -163,6 +243,8 @@ void RadioHost::open_async() {
   }
   _worker = std::thread([this] {
     try {
+      // USB 2 -> USB 3 before anything opens the chip (see ensure_superspeed).
+      ensure_superspeed();
       auto radio = std::make_unique<kp::Radio>([this](const kp::Frame &f) {
         static std::atomic<uint64_t> n{0};
         _frames.put(f, ++n);
