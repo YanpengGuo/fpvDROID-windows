@@ -6,6 +6,7 @@
 #include <libusb.h>
 
 #include <algorithm>
+#include <cstdlib>
 #include <chrono>
 #include <deque>
 #include <stdexcept>
@@ -53,7 +54,16 @@ public:
   static constexpr size_t kMinDepth = 64;
 
   InOrderReader(libusb_device_handle *h, libusb_context *ctx, int depth)
-      : _h(h), _ctx(ctx), _want(static_cast<size_t>(std::max(depth, 1))) {}
+      : _h(h), _ctx(ctx), _want(static_cast<size_t>(std::max(depth, 1))) {
+    // fpvDROID (Windows): how many bytes one C2H transfer asks for, from FPV_URB (default 16384, the chip's one
+    // packet). A bigger request lets one completion carry several packets: with the WinUSB backend's per-transfer
+    // cost, 16 KiB a submit cannot keep up with the chip, and it skips banks it was too late for.
+    if (const char *e = std::getenv("FPV_URB")) {
+      const long v = std::atol(e);
+      if (v >= 16384 && v <= 2097152)
+        _urb = static_cast<size_t>(v);
+    }
+  }
   ~InOrderReader() { stop(); }
 
   // Posts the ring. The kernel caps the memory of all posted usbfs transfers system-wide
@@ -64,7 +74,7 @@ public:
     _slots.resize(_want); // (after stop(): no transfer points into _slots any more)
     for (size_t i = 0; i < _slots.size(); i++) {
       Slot &s = _slots[i];
-      s.buf.resize(16384);
+      s.buf.resize(_urb);
       s.x = libusb_alloc_transfer(0);
       if (!s.x)
         throw std::runtime_error("libusb_alloc_transfer");
@@ -204,6 +214,7 @@ private:
   libusb_device_handle *_h;
   libusb_context *_ctx;
   size_t _want;
+  size_t _urb = 262144;
   std::vector<Slot> _slots;
   std::deque<size_t> _fifo;
   ReaderTally _tally;
