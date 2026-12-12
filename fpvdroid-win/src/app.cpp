@@ -80,7 +80,9 @@ struct App {
   std::wstring banner;  // transient message
   double banner_s = 0;
   bool swept = false;
-  bool autostart = false;  // --open: press "open adapter" once the window is up
+  bool autostart = false;   // --open: press "open adapter" once the window is up
+  double autowatch = 0.0;   // --watch <MHz>: tune there as soon as the radio is open
+  bool autotest = false;    // --test: run the synthetic stream test once the radio is open
   std::string exe_dir;
 
   js::Value status;
@@ -956,6 +958,19 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
           say(*a, L"正在打开适配器（约 5 秒）…");
         }
       }
+      if (a->autowatch > 0.0 && a->radio.open()) {
+        const double mhz = a->autowatch;
+        a->autowatch = 0.0;
+        a->radio.watch(mhz, kind_of(a->st));
+        a->page = 0;
+        say(*a, L"守频 " + std::to_wstring(int(mhz + 0.5)) + L" MHz");
+      }
+      if (a->autotest && a->radio.open()) {
+        a->autotest = false;
+        a->radio.stream_test(1, 30.0);
+        a->page = 0;
+        say(*a, L"测试流：合成图传，验证解码链路（30 秒）");
+      }
       // frames
       {
         host::FrameBuffer &fb = a->radio.frames();
@@ -1017,7 +1032,16 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
 int APIENTRY wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int) {
   // --open starts the adapter as soon as the window is up (shortcuts, scripts).
-  const bool want_open = std::wstring(GetCommandLineW()).find(L"--open") != std::wstring::npos;
+  const std::wstring cmdline = GetCommandLineW();
+  const bool want_open = cmdline.find(L"--open") != std::wstring::npos;
+  double want_watch = 0.0;  // --watch <MHz>
+  const bool want_test = cmdline.find(L"--test") != std::wstring::npos;
+  if (const size_t at = cmdline.find(L"--watch"); at != std::wstring::npos) {
+    const wchar_t *p = cmdline.c_str() + at + 7;
+    wchar_t *end = nullptr;
+    const double v = std::wcstod(p, &end);
+    if (end != p && v > 100.0 && v < 7000.0) want_watch = v;
+  }
   // Per-monitor v2 so the layout is in device pixels on scaled displays;
   // older Windows falls back to the system-DPI call.
   if (auto setctx = reinterpret_cast<BOOL(WINAPI *)(HANDLE)>(GetProcAddress(
@@ -1031,6 +1055,8 @@ int APIENTRY wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int) {
   load_settings(app.st, app.exe_dir);
   app.page = app.st.page;
   app.autostart = want_open;
+  app.autowatch = want_watch;
+  app.autotest = want_test;
 
   WNDCLASSEXW wc{};
   wc.cbSize = sizeof wc;

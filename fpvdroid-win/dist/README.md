@@ -92,6 +92,7 @@
 | 切完 USB3 后报 `LIBUSB_ERROR_NOT_SUPPORTED`，或驱动又变回 `netrtlwlanu.inf` | 切模式会让设备重新枚举一次，Windows 会重新给设备排名，Realtek 自带网卡驱动常常抢赢（我们的 WinUSB 包是 2012 年的，它是 2019 年的）。**v1.0.3 起不用手动处理**：程序在打开失败时会申请一次管理员权限，起 `tools\fix-driver.ps1 -Watch 35` 在后台盯着，设备一被抢走就绑回 WinUSB，程序同时每 700 ms 重试，最多 60 次，成功即自动连上——你只需要在 UAC 上点一次「是」。手动兜底仍然是双击 **`修复驱动.bat`**。 |
 | 每次打开都弹 UAC 正常吗 | 重绑驱动属于系统安装操作，必须管理员权限。v1.0.3 只在「设备真的被抢走」时才弹，一次冷插一次；同一个 USB3 口绑好之后再次打开不会再弹（日志里是 `usb: adapter already on USB 3`）。 |
 | USB3 下频谱扫不完、日志刷 `short (3 of 4 parts)` / `stray bank` / `dropped` | 这是芯片 C2H 在**某些 xHCI 控制器**上楔死的已知问题（上游实测同理，同一台机上只有个别口是好的）。换机器上另一个 USB3 口（优先直连 CPU 的 Type-C / 雷电口），或外接 PCIe USB3 卡；换到好口后 `fpvDROID.log` 里不该再刷这些行。 |
+| 频谱有曲线、但画面一直「未锁定」 | **先看 `fpvDROID.log` 里 `radio: watch … MHz`**：如果它不是你的频点（v1.0.3 及以前是 `watch 0.006 MHz`），那是单位 bug，升级到 v1.0.4 即修。修好后仍无画面，再依次确认：图传是否通电、频道对不对（A1=5865 等）、模拟/HDZero 模式选对、`fpvDROID.log` 里是否在刷 `stray bank` / `the chip skipped` —— 在刷就是 USB 侧收不动（见上一条）。 |
 | 打开成功但一直没画面 | 先「扫描」确认有信号；模拟图传选「模拟接收」，HDZero 选「HDZero 接收」；确认频率对得上（A1=5865 等）。 |
 | 画面卡顿、丢块数一直涨 | 降到 20 MS/s 试试，或换 USB3 口；HDZero 1080p30 对 USB3 带宽最敏感。 |
 | 提示找不到 OSD 字体 | `assets\osd\BTFL_000.bmp` 丢了；从压缩包里恢复即可。 |
@@ -178,6 +179,11 @@ fpvDROID-windows\
 * 没有录制视频文件（只存 IQ）；没有 AV 输出 / 眼镜模式；没有多网卡同时收。
 
 ## 10. 变更记录
+
+### v1.0.4（2026-12-12）
+
+* 修：**守频/扫描把 MHz 当 Hz 传给了射频层**。`kp::Radio::watch/scan` 收的是 Hz，Win32 外壳传的是 MHz，于是每次守频实际调到 `0.006 MHz`（日志里的 `radio: watch 0.006 MHz`）——频谱正常是因为它走的是另一条 `sweep` 路径（那里已经乘过 1e6），所以现象就是「频谱有曲线、画面永远没信号」。现在 `RadioHost::scan/watch` 统一在边界乘 1e6，日志变成 `radio: watch 5732.000 MHz at 20 MS/s`。
+* 加：命令行 `--watch <MHz>`（启动并守频）与 `--test`（跑一次合成流测试）。
 
 ### v1.0.3（2026-12-12）
 

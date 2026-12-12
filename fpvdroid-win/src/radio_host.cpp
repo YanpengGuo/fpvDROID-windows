@@ -378,8 +378,9 @@ void RadioHost::close() {
     }                                          \
   } while (0)
 
-void RadioHost::scan(double prefer_mhz, kp::Kind kind) { HOST_GUARD(_radio->scan(prefer_mhz, kind)); }
-void RadioHost::watch(double mhz, kp::Kind kind) { HOST_GUARD(_radio->watch(mhz, kind)); }
+// kp::Radio takes Hz (Radio::watch/scan); the UI speaks MHz - convert here, once.
+void RadioHost::scan(double prefer_mhz, kp::Kind kind) { HOST_GUARD(_radio->scan(prefer_mhz * 1e6, kind)); }
+void RadioHost::watch(double mhz, kp::Kind kind) { HOST_GUARD(_radio->watch(mhz * 1e6, kind)); }
 void RadioHost::idle() { HOST_GUARD(_radio->idle()); }
 void RadioHost::sweep(double lo, double hi) { HOST_GUARD(_radio->sweep(lo * 1e6, hi * 1e6)); }
 void RadioHost::stream_test(int rate, double seconds) { HOST_GUARD(_radio->stream_test(rate, seconds)); }
