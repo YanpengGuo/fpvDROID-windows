@@ -40,7 +40,7 @@
    
    > 冷插后如果设备已经被 Realtek 网卡驱动抢走，程序会弹一次 **UAC**：点「是」，它自己把驱动绑回 WinUSB 并继续（v1.0.3 起不用再手动双击 bat）。
 
-打开成功后状态变成 `已连接 · 8822B · USB3`，点「扫描」或选频道 →「守频」就有画面了。
+打开成功后状态变成 `已连接 · RTL8812BU · USB3`，点「扫描」或选频道 →「守频」就有画面了。
 
 ## 3. 界面
 
@@ -97,6 +97,7 @@
 | `固件上传超时` | 多为 USB2 口 / 劣质线。换 USB3 口和短线。 |
 | `适配器已连上，但驱动拒绝为它建立通道` | 芯片型号不在当前版本的支持里，或被别的程序占着。`fpvDROID.log` 里紧跟着的 `devourer [...]` 行会写明具体原因。v1.0.1 已修掉 8822B 被判「未编译支持」的问题。 |
 | USB 口明明是 3.0，设备却是 2.0（480 Mbit/s） | 8812BU 冷插默认以 USB2 枚举，这是芯片行为不是接口问题：切 USB3 要驱动写 `PAD_CTRL2` 的 `USB23_SW_MODE`，Windows 上没人替你做。v1.0.2 起程序在打开适配器时自动切换，日志出现 `Running USB bus at 5000MBit/s` 才算切成。切不过去就是口不是真 USB3、或线缺 SS 线对。 |
+| 状态行写 `RTL8812BU`，日志和文档里又是 `8822B` | 同一颗芯片的两个名字。die 的 `SYS_CFG2` chip-id 是 `0x0a`（8822B，Jaguar2 2T2R 11ac），Realtek 把 WiFi-only 那一支包成 **RTL8812BU** 卖，带蓝牙的才叫 8822BU；Windows 自己的驱动对同一个 `USB\VID_0BDA&PID_B812` 也写「Realtek 8812BU Wireless LAN 802.11ac USB NIC」。界面用商品名，日志用芯片名，排查时两边对得上就行。 |
 | 切完 USB3 后报 `LIBUSB_ERROR_NOT_SUPPORTED`，或驱动又变回 `netrtlwlanu.inf` | 切模式会让设备重新枚举一次，Windows 会重新给设备排名，Realtek 自带网卡驱动常常抢赢（我们的 WinUSB 包是 2012 年的，它是 2019 年的）。**v1.0.3 起不用手动处理**：程序在打开失败时会申请一次管理员权限，起 `tools\fix-driver.ps1 -Watch 35` 在后台盯着，设备一被抢走就绑回 WinUSB，程序同时每 700 ms 重试，最多 60 次，成功即自动连上——你只需要在 UAC 上点一次「是」。手动兜底仍然是双击 **`修复驱动.bat`**。 |
 | 每次打开都弹 UAC 正常吗 | 重绑驱动属于系统安装操作，必须管理员权限。v1.0.3 只在「设备真的被抢走」时才弹，一次冷插一次；同一个 USB3 口绑好之后再次打开不会再弹（日志里是 `usb: adapter already on USB 3`）。 |
 | USB3 下频谱扫不完、日志刷 `short (3 of 4 parts)` / `stray bank` / `dropped` | 这是芯片 C2H 在**某些 xHCI 控制器**上楔死的已知问题（上游实测同理，同一台机上只有个别口是好的）。换机器上另一个 USB3 口（优先直连 CPU 的 Type-C / 雷电口），或外接 PCIe USB3 卡；换到好口后 `fpvDROID.log` 里不该再刷这些行。 |
@@ -190,6 +191,11 @@ fpvDROID-windows\
 * **DJI 只识别、不解码**：频谱页能认出 DJI（V1/V2、O3、O4）的数字图传信号并把它对到频道上，但不会出画面，也不能守频。DJI 的图传是加密的，上游 `dsp/digital.h` 写明了 *Nothing is decoded*；要画面只能用 DJI 自己的眼镜 / APP。HDZero 是能解码的，那是另一条链路（`HDZero 接收`）。
 
 ## 10. 变更记录
+
+### v1.0.11（2026-12-14）
+
+* 改：适配器那一行原来显示芯片的真身 `RTL8822B`，改成市面上和 Windows 驱动都在用的 **`RTL8812BU`**。两者是同一个东西：这颗 die 的 `SYS_CFG2` chip-id 是 `0x0a`（8822B，Jaguar2 2T2R 11ac），Realtek 把 WiFi-only 的那一支包成 RTL8812BU 卖，带蓝牙的才叫 8822BU；设备管理器里同一个 `USB\VID_0BDA&PID_B812` 写的就是「Realtek 8812BU Wireless LAN 802.11ac USB NIC」。日志里仍然记 8822B，排查时对得上驱动。
+* 不改行为：驱动、速率、扫描守频全和 v1.0.10 一样。
 
 ### v1.0.10（2026-12-14）
 

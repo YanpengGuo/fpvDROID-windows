@@ -731,7 +731,12 @@ void paint_sidebar(App &a, HDC dc, const RECT &side) {
     const js::Value st = a.radio.status();
     if (open) {
       state += L" · ";
-      state += ui_w(st.find("chip") ? st.find("chip")->s() : "8812BU");
+      // The die reports 8822B (SYS_CFG2 chip-id 0x0a) and devourer passes that through, but Realtek sells this
+      // package as RTL8812BU: Windows' own driver lists it as "Realtek 8812BU Wireless LAN 802.11ac USB NIC" for the
+      // same 0bda:b812. Show the name on the box; the die's stays in the log.
+      std::string chip = st.find("chip") ? st.find("chip")->s() : "RTL8812BU";
+      if (chip == "RTL8822B") chip = "RTL8812BU";
+      state += ui_w(chip);
       if (st.find("usb3") && st.find("usb3")->flag()) state += L" · USB3";
       else state += L" · USB2";
       if (st.find("dead") && st.find("dead")->flag()) state += L" · 已断流";
