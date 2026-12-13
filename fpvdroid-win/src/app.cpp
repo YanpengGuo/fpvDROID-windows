@@ -539,7 +539,7 @@ void paint_picture(App &a, HDC dc, const RECT &area) {
 
 void paint_spectrum(App &a, HDC dc, const RECT &area) {
   ui_fill(dc, area, RGB(12, 14, 18));
-  RECT plot{area.left + 44, area.top + 34, area.right - 12, area.bottom - 26};
+  RECT plot{area.left + 44, area.top + 34, area.right - 12, area.bottom - 40};
   if (plot.right <= plot.left + 20 || plot.bottom <= plot.top + 20) return;
 
   const js::Value sp = a.radio.spectrum();
@@ -598,7 +598,35 @@ void paint_spectrum(App &a, HDC dc, const RECT &area) {
 
   // channel ticks: the analog bands', or a digital system's channels when one is picked on the sidebar
   const js::Value *signals = sp.find("signals");
-  const std::vector<TickCh> ticks = tick_channels(a.st);
+  std::vector<TickCh> ticks = tick_channels(a.st);
+  /* fpv_channels() lists a band at a time (all of A, then B, E, F, R, L), not by
+   * frequency, so a left-to-right "keep this much clear" test compared each
+   * label against a neighbour that could be 200 MHz away -- and dropped most of
+   * the plan as already covered. Sort first, then the ticks really do walk the
+   * axis in one direction. */
+  std::sort(ticks.begin(), ticks.end(),
+            [](const TickCh &a, const TickCh &b) { return a.mhz < b.mhz; });
+  /* A band plan puts ~48 channels on a ~600 px axis (12-13 px apart), narrower
+   * than a two-character label. One row then showed only every third or fourth
+   * channel, in an irregular pattern. Give the labels two staggered rows when
+   * the spacing is that tight -- that doubles what fits and keeps the plan
+   * readable -- and clamp the outermost labels so none is cut in half. */
+  int widest = 10;
+  int shown = 0;
+  for (const auto &t : ticks)
+    if (t.mhz >= lo && t.mhz <= hi) {
+      shown++;
+      widest = std::max(widest, static_cast<int>(ui_text_w(dc, t.name, 9)));
+    }
+  const int span_px = plot.right - plot.left;
+  const int widest_ch = ui_text_w(dc, L"0", 9);
+  /* Below about widest+8 px per channel no horizontal layout can hold the plan:
+   * two characters are simply wider than the slot, and staggering rows only
+   * buys one extra channel before the crowded spots (5725-5740 packs four)
+   * start swallowing each other. Turn the labels on their side instead -- one
+   * character per line needs ~8 px of width, which every channel has room for,
+   * so the whole plan shows and the reading order stays left to right. */
+  const bool upright = shown > 1 && span_px / shown < widest + 8;
   int labelled = -4096;
   for (const auto &t : ticks) {
     if (t.mhz < lo || t.mhz > hi) continue;
@@ -607,10 +635,24 @@ void paint_spectrum(App &a, HDC dc, const RECT &area) {
     RECT tick{x, plot.top, x + 1, plot.bottom};
     ui_fill(dc, tick, lit ? RGB(92, 116, 132) : RGB(50, 58, 68));
     const COLORREF tc = lit ? RGB(160, 215, 245) : RGB(132, 143, 156);
-    const int tw = ui_text_w(dc, t.name, 9);
-    if (x - labelled >= 6) {
-      ui_text(dc, x - tw / 2, plot.bottom + 2, t.name, 9, tc);
-      labelled = x + tw / 2;
+    if (upright) {
+      if (x - widest_ch / 2 < labelled) continue;
+      int yy = plot.bottom + 2;
+      for (size_t k = 0; k < t.name.size(); k++) {
+        const std::wstring ch(1, t.name[k]);
+        ui_text(dc, x - ui_text_w(dc, ch, 9) / 2, yy, ch, 9, tc);
+        yy += 9;
+      }
+      labelled = x + widest_ch / 2;
+    } else {
+      const int tw = ui_text_w(dc, t.name, 9);
+      int lx = x - tw / 2;
+      if (lx < plot.left) lx = plot.left;
+      if (lx + tw > plot.right) lx = plot.right - tw;
+      if (lx - labelled >= 3) {
+        ui_text(dc, lx, plot.bottom + 2, t.name, 9, tc);
+        labelled = lx + tw;
+      }
     }
   }
   if (const wchar_t *ti = tick_title(a.st); ti && *ti)
@@ -650,9 +692,10 @@ void paint_spectrum(App &a, HDC dc, const RECT &area) {
   }
 
   // axis labels
-  ui_text(dc, plot.left - 6, plot.bottom + 16, fmt(L"%.0f", lo), 11, a.theme.dim);
+  const int axis_y = plot.bottom + (upright ? 26 : 16);
+  ui_text(dc, plot.left - 6, axis_y, fmt(L"%.0f", lo), 11, a.theme.dim);
   const std::wstring right = fmt(L"%.0f MHz", hi);
-  ui_text(dc, plot.right - ui_text_w(dc, right, 11), plot.bottom + 16, right, 11, a.theme.dim);
+  ui_text(dc, plot.right - ui_text_w(dc, right, 11), axis_y, right, 11, a.theme.dim);
   if (!a.radio.open())
     ui_text_in(dc, area, L"适配器未打开", 16, a.theme.dim, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 }
