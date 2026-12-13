@@ -80,6 +80,10 @@ class RadioHost {
   bool load_osd_font(const std::string &bmp_path, std::string *why);
   void log_sink(int level, const char *line);
 
+  // Run tools\<script> elevated, for the sidebar's driver buttons. One UAC
+  // prompt each time; false when the script is not next to the exe.
+  bool run_tool(const wchar_t *script);
+
  private:
   void poller();
 

@@ -748,6 +748,30 @@ void paint_sidebar(App &a, HDC dc, const RECT &side) {
       ui_text_in(dc, RECT{x, y, x + w, y + 34}, ui_w(err), 11, a.theme.bad, DT_LEFT | DT_WORDBREAK);
       y += 36;
     }
+    // Driver plumbing on demand, one UAC each: "重装驱动" installs or rebinds the
+    // bundled WinUSB package (DriverVer 2099) so a fresh machine never needs
+    // Zadig; "删除驱动" uninstalls it and hands the adapter back to the Realtek
+    // net driver.
+    y += 2;
+    RECT b3{x, y, x + w / 2 - 4, y + 28};
+    if (ui_button(ui, b3, L"重装驱动", false, true, 12)) {
+      if (a.radio.run_tool(L"fix-driver.ps1"))
+        say(a, L"已申请管理员权限：脚本会装上内置的 WinUSB 驱动并重绑，完成后点「打开适配器」");
+      else
+        say(a, L"驱动脚本没能启动：确认 zip 整个解压，并在 UAC 上点「是」");
+    }
+    RECT b4{b3.right + 8, y, x + w, y + 28};
+    if (ui_button(ui, b4, L"删除驱动", false, true, 12)) {
+      if (a.radio.open()) {
+        a.radio.close();
+        a.applied = false;
+      }
+      if (a.radio.run_tool(L"remove-driver.ps1"))
+        say(a, L"已申请管理员权限删除驱动：删完适配器回到网卡模式，重新插拔一次即可");
+      else
+        say(a, L"驱动脚本没能启动：确认 zip 整个解压，并在 UAC 上点「是」");
+    }
+    y += 34;
   }
 
   // what the Spectrum tab marks: its ticks are the analog bands' or a digital system's channels

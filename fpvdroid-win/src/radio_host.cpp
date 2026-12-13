@@ -77,13 +77,22 @@ RadioHost::RadioHost() {
   g_host = this;
   if (!_sink_set) {
     _sink_set = true;
-    std::string path = "fpvDROID.log";
-    g_logf = std::fopen(path.c_str(), "a");
+    // Next to the exe, not in whatever directory the shell happened to start us
+    // in: the log a user is asked to send is then always in one place.
+    wchar_t exe[MAX_PATH];
+    const DWORD n = GetModuleFileNameW(nullptr, exe, MAX_PATH);
+    std::wstring logp = L"fpvDROID.log";
+    if (n && n < MAX_PATH) {
+      std::wstring dir(exe, n);
+      const size_t slash = dir.find_last_of(L"\\/");
+      if (slash != std::wstring::npos) logp = dir.substr(0, slash + 1) + L"fpvDROID.log";
+    }
+    g_logf = _wfopen(logp.c_str(), L"a");
     // devourer (the chip driver) logs to stderr, and this is a -mwindows build:
     // with no console, every one of those lines — including the exact reason a
     // CreateRadio/bring-up failed — would be written nowhere. Point stderr at
     // the same log so a user's fpvDROID.log is self-explanatory.
-    std::freopen(path.c_str(), "a", stderr);
+    _wfreopen(logp.c_str(), L"a", stderr);
     kp::set_log_sink(&sink_trampoline);
   }
   _poll = std::thread([this] { poller(); });
@@ -218,12 +227,13 @@ UsbSpeed ensure_superspeed() {
 
 
 // Every re-enumeration (the USB 2 -> USB 3 switch, a replug) makes Windows rank
-// the drivers again, and the Realtek net driver (netrtwlanu.inf, 2019) outranks
-// the WinUSB package we ship (libwdi, 2012): the device comes back as class Net
-// and libusb can no longer open it ("NOT_SUPPORTED"). Re-binding needs admin, so
-// start the bundled fix-driver.ps1 elevated once and let it watch: it rebinds
-// now, and again whenever the adapter shows up under another driver while we
-// perform the switch. One UAC prompt covers the whole open.
+// the drivers again, and the inbox Realtek net driver would take the adapter
+// back: it comes up as class Net and libusb can no longer open it
+// ("NOT_SUPPORTED"). fpvDROID ships its own WinUSB package with DriverVer 2099,
+// so it wins that contest outright and this mostly never fires. The helper
+// stays as the fallback for machines where something else outranks us - and
+// fix-driver.ps1 installs the bundled package first, so a fresh machine no
+// longer needs Zadig. One UAC prompt covers the whole open.
 bool transient_open_error(const std::string &m) {
   // While the helper is rebinding, the adapter disappears and comes back: all of
   // these mean "try again in a moment", not "give up".
@@ -290,6 +300,37 @@ bool start_driver_helper(int watch_s) {
     return false;
   }
   KP_LOGI("usb: driver helper started - it rebinds WinUSB whenever the adapter re-enumerates");
+  return true;
+}
+
+// The two sidebar buttons: "重装驱动" runs fix-driver.ps1, "删除驱动" runs
+// remove-driver.ps1. Same elevation as the helper, but the console stays
+// visible so the user can watch pnputil work and read whatever it says.
+bool RadioHost::run_tool(const wchar_t *script) {
+  wchar_t exe[MAX_PATH];
+  const DWORD n = GetModuleFileNameW(nullptr, exe, MAX_PATH);
+  if (!n || n == MAX_PATH) return false;
+  std::wstring dir(exe, n);
+  const size_t slash = dir.find_last_of(L"\\/");
+  if (slash == std::wstring::npos) return false;
+  dir.erase(slash + 1);
+  const std::wstring ps1 = dir + L"tools\\" + script;
+  if (GetFileAttributesW(ps1.c_str()) == INVALID_FILE_ATTRIBUTES) {
+    log_sink(2, "没找到 tools 里的驱动脚本：请把 zip 整个解压后再运行 fpvDROID.exe");
+    return false;
+  }
+  std::wstring args = L"-NoProfile -ExecutionPolicy Bypass -File \"" + ps1 + L"\"";
+  SHELLEXECUTEINFOW sei{};
+  sei.cbSize = sizeof sei;
+  sei.fMask = SEE_MASK_FLAG_NO_UI;
+  sei.lpVerb = L"runas";
+  sei.lpFile = L"powershell.exe";
+  sei.lpParameters = args.c_str();
+  sei.nShow = SW_SHOWNORMAL;
+  if (!ShellExecuteExW(&sei)) {
+    log_sink(2, "驱动脚本没有启动：UAC 上点了「否」，或者系统不允许提权");
+    return false;
+  }
   return true;
 }
 
