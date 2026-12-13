@@ -42,6 +42,7 @@ struct Settings {
   bool blind_spot = true;
   double span_lo = 5645, span_hi = 5945;
   int spec_system = 0;  // what the Spectrum tab marks: 0 analog, 1-3 DJI (V1/V2, O3, O4), 4 HDZero
+  int spec_band = -1;   // analog only, which band's channels the tab marks: -1 all, else index in "RFABEL"
   int page = 0;  // 0 picture, 1 spectrum, 2 log
   double tuned_mhz = 0;  // what is really watched, MHz; 0: whatever the table channel is (a scan, "发现" tune off it)
 };
@@ -83,7 +84,13 @@ const std::vector<DjiModel> &dji_models() {
 std::vector<TickCh> tick_channels(const Settings &st) {
   std::vector<TickCh> v;
   if (st.spec_system == 0) {
-    for (const auto &c : kp::fpv_channels()) v.push_back({ui_w(c.name), c.mhz, false});
+    /* One band at a time when the row on the sidebar asks for it: the plan is
+     * listed band by band, so the letter is just the name's first character. */
+    static const char *kBand = "RFABEL";
+    for (const auto &c : kp::fpv_channels()) {
+      if (st.spec_band >= 0 && (!c.name || c.name[0] != kBand[st.spec_band])) continue;
+      v.push_back({ui_w(c.name), c.mhz, false});
+    }
   } else if (st.spec_system <= 3) {
     for (const auto &c : dji_models()[size_t(st.spec_system - 1)].ch) v.push_back(c);
   } else {
@@ -225,6 +232,7 @@ void load_settings(Settings &s, const std::string &dir) {
     else if (k == "span_lo") s.span_lo = v;
     else if (k == "span_hi") s.span_hi = v;
     else if (k == "spec_system") s.spec_system = int(v);
+    else if (k == "spec_band") s.spec_band = int(v);
     else if (k == "page") s.page = int(v);
   }
   std::fclose(f);
@@ -240,8 +248,8 @@ void save_settings(const Settings &s, const std::string &dir) {
   std::fprintf(f, "offset=%d\nosd=%d\ncomb=%d\nsmooth=%d\nstrips=%d\nconceal=%d\n", int(s.offset), int(s.osd),
                int(s.comb), int(s.smooth), int(s.strips), int(s.conceal));
   std::fprintf(f, "app_gain=%d\nblind_spot=%d\n", int(s.app_gain), int(s.blind_spot));
-  std::fprintf(f, "span_lo=%.0f\nspan_hi=%.0f\nspec_system=%d\npage=%d\n", s.span_lo, s.span_hi, s.spec_system,
-               s.page);
+  std::fprintf(f, "span_lo=%.0f\nspan_hi=%.0f\nspec_system=%d\nspec_band=%d\npage=%d\n", s.span_lo,
+               s.span_hi, s.spec_system, s.spec_band, s.page);
   std::fclose(f);
 }
 
@@ -539,7 +547,7 @@ void paint_picture(App &a, HDC dc, const RECT &area) {
 
 void paint_spectrum(App &a, HDC dc, const RECT &area) {
   ui_fill(dc, area, RGB(12, 14, 18));
-  RECT plot{area.left + 44, area.top + 34, area.right - 12, area.bottom - 40};
+  RECT plot{area.left + 44, area.top + 34, area.right - 12, area.bottom - 48};
   if (plot.right <= plot.left + 20 || plot.bottom <= plot.top + 20) return;
 
   const js::Value sp = a.radio.spectrum();
@@ -606,28 +614,28 @@ void paint_spectrum(App &a, HDC dc, const RECT &area) {
    * axis in one direction. */
   std::sort(ticks.begin(), ticks.end(),
             [](const TickCh &a, const TickCh &b) { return a.mhz < b.mhz; });
-  /* A band plan puts ~48 channels on a ~600 px axis (12-13 px apart), narrower
-   * than a two-character label. One row then showed only every third or fourth
-   * channel, in an irregular pattern. Give the labels two staggered rows when
-   * the spacing is that tight -- that doubles what fits and keeps the plan
-   * readable -- and clamp the outermost labels so none is cut in half. */
-  int widest = 10;
-  int shown = 0;
-  for (const auto &t : ticks)
-    if (t.mhz >= lo && t.mhz <= hi) {
-      shown++;
-      widest = std::max(widest, static_cast<int>(ui_text_w(dc, t.name, 9)));
-    }
-  const int span_px = plot.right - plot.left;
-  const int widest_ch = ui_text_w(dc, L"0", 9);
-  /* Below about widest+8 px per channel no horizontal layout can hold the plan:
-   * two characters are simply wider than the slot, and staggering rows only
-   * buys one extra channel before the crowded spots (5725-5740 packs four)
-   * start swallowing each other. Turn the labels on their side instead -- one
-   * character per line needs ~8 px of width, which every channel has room for,
-   * so the whole plan shows and the reading order stays left to right. */
-  const bool upright = shown > 1 && span_px / shown < widest + 8;
-  int labelled = -4096;
+  /* Horizontal labels, always: they read left to right in one pass, and this is
+   * a frequency ruler, not a table.
+   *
+   * The analog plan puts 48 channels on a ~830 px axis (17 px each) while a
+   * two-character label needs ~17 px, and it packs four of them into the 15 MHz
+   * around 5730 as well, so one row cannot hold the plan. Two rows can, if the
+   * labels fill the top row left to right and only drop to the second row where
+   * the top one is already taken -- which is also what keeps the sparse parts of
+   * any plan (HDZero's L1-L8, DJI's three O3 channels) on a single tidy line
+   * instead of zig-zagging between rows for no reason. A label is skipped only
+   * when both rows are full, and by then the axis really is out of room. */
+  /* Three rows under the axis, in 8 px type: a label that goes above the plot reads
+   * as detached from its tick, and on the analog plan only one or two ever would,
+   * so every label stays under the ruler. */
+  /* 8 px type only where the whole analog plan is on show; a band or a digital
+   * system has room for the 9 px the rest of the app uses. */
+  const int fsz = (a.st.spec_system == 0 && a.st.spec_band < 0) ? 8 : 9;
+  /* 8 px letters at 1 px of air still read apart; 9 px ones need three, or a
+   * wide marker such as DJI's 40M runs into the channel number beside it. */
+  const int gap = fsz <= 8 ? 1 : 3;
+  int last_x[3] = {-4096, -4096, -4096};
+  int rows_used = 0;
   for (const auto &t : ticks) {
     if (t.mhz < lo || t.mhz > hi) continue;
     const int x = plot.left + int((t.mhz - lo) / (hi - lo) * (plot.right - plot.left));
@@ -635,24 +643,36 @@ void paint_spectrum(App &a, HDC dc, const RECT &area) {
     RECT tick{x, plot.top, x + 1, plot.bottom};
     ui_fill(dc, tick, lit ? RGB(92, 116, 132) : RGB(50, 58, 68));
     const COLORREF tc = lit ? RGB(160, 215, 245) : RGB(132, 143, 156);
-    if (upright) {
-      if (x - widest_ch / 2 < labelled) continue;
-      int yy = plot.bottom + 2;
-      for (size_t k = 0; k < t.name.size(); k++) {
-        const std::wstring ch(1, t.name[k]);
-        ui_text(dc, x - ui_text_w(dc, ch, 9) / 2, yy, ch, 9, tc);
-        yy += 9;
+    const int tw = ui_text_w(dc, t.name, fsz);
+    int lx = x - tw / 2;
+    if (lx < plot.left) lx = plot.left;
+    if (lx + tw > plot.right) lx = plot.right - tw;
+    /* Two pixels of air between labels is enough to read them apart, and every
+     * pixel of slack here is another channel that fits. A label that collides on
+     * the top row moves down to the free one instead of being dropped: DJI's
+     * wide "40M" marker sits right where the next channel number would go, and
+     * losing CH2 there looks like the plan itself is missing a channel. */
+    /* A label that collides on its row tries to slide a few pixels instead of
+     * giving up: on the analog plan two channels 2 MHz apart ask for the same
+     * spot, and four pixels of sideways give is the difference between showing
+     * both and dropping one. The tick still marks the exact frequency. */
+    static const int kShift[5] = {0, -3, 3, -6, 6};
+    int row = -1;
+    for (int r = 0; r < 3 && row < 0; r++)
+      for (int k = 0; k < 5; k++) {
+        int c = lx + kShift[k];
+        if (c < plot.left) c = plot.left;
+        if (c + tw > plot.right) c = plot.right - tw;
+        if (c - last_x[r] >= gap) {
+          row = r;
+          lx = c;
+          break;
+        }
       }
-      labelled = x + widest_ch / 2;
-    } else {
-      const int tw = ui_text_w(dc, t.name, 9);
-      int lx = x - tw / 2;
-      if (lx < plot.left) lx = plot.left;
-      if (lx + tw > plot.right) lx = plot.right - tw;
-      if (lx - labelled >= 3) {
-        ui_text(dc, lx, plot.bottom + 2, t.name, 9, tc);
-        labelled = lx + tw;
-      }
+    if (row >= 0) {
+      ui_text(dc, lx, plot.bottom + 2 + row * 10, t.name, fsz, tc);
+      last_x[row] = lx + tw;
+      if (row > rows_used) rows_used = row;
     }
   }
   if (const wchar_t *ti = tick_title(a.st); ti && *ti)
@@ -692,7 +712,7 @@ void paint_spectrum(App &a, HDC dc, const RECT &area) {
   }
 
   // axis labels
-  const int axis_y = plot.bottom + (upright ? 26 : 16);
+  const int axis_y = plot.bottom + 14 + rows_used * 10;
   ui_text(dc, plot.left - 6, axis_y, fmt(L"%.0f", lo), 11, a.theme.dim);
   const std::wstring right = fmt(L"%.0f MHz", hi);
   ui_text(dc, plot.right - ui_text_w(dc, right, 11), axis_y, right, 11, a.theme.dim);
@@ -831,6 +851,20 @@ void paint_sidebar(App &a, HDC dc, const RECT &side) {
       }
     }
     y += 3 * 26;
+    /* Analog's bands, as the Android app's row over the plot: pick one and the
+     * tab marks just its eight channels on an unchanged, full-span axis. */
+    if (a.st.spec_system == 0) {
+      const wchar_t *bn[7] = {L"全部", L"R", L"F", L"A", L"B", L"E", L"L"};
+      const int cw = (w - 6 * 4) / 7;
+      for (int i = 0; i < 7; i++) {
+        RECT r{x + i * (cw + 4), y, x + i * (cw + 4) + cw, y + 22};
+        if (ui_chip(ui, r, bn[i], a.st.spec_band == i - 1)) {
+          a.st.spec_band = i - 1;
+          say(a, i == 0 ? L"刻度：全部波段" : std::wstring(L"刻度：") + bn[i] + L" 波段");
+        }
+      }
+      y += 26;
+    }
     ui_text(dc, x, y, L"只改频谱页刻度", 10, a.theme.dim);
     y += 16;
     ui_text(dc, x, y, L"HDZ = HDZero", 10, a.theme.dim);
