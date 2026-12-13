@@ -43,6 +43,7 @@ struct Settings {
   double span_lo = 5645, span_hi = 5945;
   int spec_system = 0;  // what the Spectrum tab marks: 0 analog, 1-3 DJI (V1/V2, O3, O4), 4 HDZero
   int page = 0;  // 0 picture, 1 spectrum, 2 log
+  double tuned_mhz = 0;  // what is really watched, MHz; 0: whatever the table channel is (a scan, "发现" tune off it)
 };
 
 // ---------------------------------------------------------------- digital channel plans
@@ -154,6 +155,7 @@ struct App {
   bool mouse_down = false;
 
   bool applied = false;  // settings pushed to a freshly opened radio
+  bool scanning = false;  // a scan is under way: its end tunes to a pilot of its own
   uint64_t drawn = 0;
   double fps_t0 = 0;
   uint64_t fps_n = 0;
@@ -277,6 +279,10 @@ std::wstring channel_name(const Settings &s) {
 
 kp::Kind kind_of(const Settings &s) { return s.kind == 1 ? kp::Kind::Hdz : kp::Kind::Analog; }
 
+// Defined below with the rest of the tuning helpers: 守频 and 扫描 start from the table's frequency, whatever the
+// readout may be holding from a scan that measured one.
+double table_mhz(const Settings &s);
+
 void say(App &a, const std::wstring &text) {
   a.banner = text;
   a.banner_s = now_s();
@@ -287,7 +293,8 @@ void watch_now(App &a) {
     say(a, L"适配器未打开");
     return;
   }
-  a.radio.watch(channel_mhz(a.st), kind_of(a.st));
+  a.st.tuned_mhz = 0;  // the table's frequency again
+  a.radio.watch(table_mhz(a.st), kind_of(a.st));
   a.page = 0;
   say(a, std::wstring(L"守频 ") + channel_name(a.st));
 }
@@ -297,7 +304,8 @@ void scan_now(App &a) {
     say(a, L"适配器未打开");
     return;
   }
-  a.radio.scan(channel_mhz(a.st), kind_of(a.st));
+  a.radio.scan(table_mhz(a.st), kind_of(a.st));
+  a.scanning = false;
   say(a, L"扫描中…");
 }
 
@@ -336,6 +344,81 @@ std::wstring fmt(const wchar_t *f, ...) {
   _vsnwprintf_s(buf, 512, _TRUNCATE, f, ap);
   va_end(ap);
   return std::wstring(buf);
+}
+
+// ---------------------------------------------------------------- what is watched
+//
+// The panel, the HUD and the status bar say what is being watched, and that is not always the channel the last click
+// chose: a scan ends by watching the pilot it found (radio/pilots.cpp: watch_after_scan), and a row of "发现" tunes to
+// the frequency the scan measured — 5658.29 for Raceband R1, say. tuned_mhz keeps the frequency actually watched (0:
+// the table channel's), so the readout and the radio agree.
+
+double table_mhz(const Settings &s) {
+  const auto &ch = kp::fpv_channels();
+  return ch[size_t(s.channel) % ch.size()].mhz;
+}
+
+double tuned_mhz(const Settings &s) { return s.tuned_mhz > 0 ? s.tuned_mhz : table_mhz(s); }
+
+// The nearest table channel to mhz, or -1 when none is within 1 MHz: the chip to light up.
+int nearest_channel(double mhz) {
+  const auto &ch = kp::fpv_channels();
+  int best = -1;
+  double bd = 1.0;
+  for (size_t i = 0; i < ch.size(); i++) {
+    const double d = std::fabs(ch[i].mhz - mhz);
+    if (d < bd) {
+      bd = d;
+      best = int(i);
+    }
+  }
+  return best;
+}
+
+// HDZero's name for mhz, or "HDZ" when it sits on none of its channels.
+std::wstring hdz_name(double mhz) {
+  for (const auto &c : kp::kHdzChannels)
+    if (std::fabs(c.hz / 1e6 - mhz) < 1.0) return ui_w(c.name);
+  return L"HDZ";
+}
+
+std::wstring tuned_name(const Settings &s) { return s.kind == 1 ? hdz_name(tuned_mhz(s)) : channel_name(s); }
+
+// Show mhz as what is watched: the chips light the nearest table channel (none of them for an HDZero watch).
+void set_tuned(App &a, double mhz, int kind) {
+  a.st.tuned_mhz = mhz;
+  a.st.kind = kind;
+  if (kind == 0) {
+    const int i = nearest_channel(mhz);
+    if (i >= 0) a.st.channel = i;
+  }
+}
+
+// Follow the radio. Without this a scan that locks onto a pilot leaves the readout naming the channel it started
+// from — the picture is there, so it looks as if nothing switched. Every frame that is cheap: status() is a snapshot.
+void follow_radio(App &a) {
+  if (!a.radio.open()) return;
+  const js::Value st = a.radio.status();
+  const std::string mode = st.find("mode") ? st.find("mode")->s() : "idle";
+  if (mode == "scan") {
+    a.scanning = true;
+    return;
+  }
+  if (mode != "watch") return;
+  const double mhz = st.find("watch_hz") ? st.find("watch_hz")->d() / 1e6 : 0;
+  if (mhz <= 0) return;
+  const int kind = (st.find("kind") && st.find("kind")->s() == "hdzero") ? 1 : 0;
+  if (std::fabs(mhz - tuned_mhz(a.st)) < 0.05 && kind == a.st.kind) {
+    a.scanning = false;
+    return;
+  }
+  set_tuned(a, mhz, kind);
+  if (a.scanning) {  // the scan's own pick: say what it found, and go back to the picture
+    a.scanning = false;
+    a.page = 0;
+    say(a, fmt(L"扫描到 %s %.1f MHz，已守频", tuned_name(a.st).c_str(), mhz));
+  }
+  InvalidateRect(a.hwnd, nullptr, FALSE);
 }
 
 void ensure_dib(App &a, int w, int h) {
@@ -423,7 +506,7 @@ void paint_picture(App &a, HDC dc, const RECT &area) {
   const js::Value st = a.radio.status();
   const js::Value *video = st.find("video");
   const std::string mode = st.find("mode") ? st.find("mode")->s() : "idle";
-  std::wstring hud = fmt(L"%s  %.0f MHz  %s", channel_name(a.st).c_str(), channel_mhz(a.st),
+  std::wstring hud = fmt(L"%s  %.1f MHz  %s", tuned_name(a.st).c_str(), tuned_mhz(a.st),
                          kind_of(a.st) == kp::Kind::Hdz ? L"HDZero" : L"模拟");
   std::wstring line2 = ui_w(mode);
   if (st.find("chip")) line2 += L"  " + ui_w(st.find("chip")->s());
@@ -739,10 +822,11 @@ void paint_sidebar(App &a, HDC dc, const RECT &side) {
                 p.find("snr") ? p.find("snr")->d() : 0.0);
         ui_text(dc, x + 2, y + 3, text, 12, hot ? a.theme.accent : a.theme.text);
         if (ui.take_click(row) && a.radio.open()) {
-          a.st.kind = kind == "hdzero" ? 1 : 0;
-          a.radio.watch(p.find("mhz")->d(), kind_of(a.st));
+          const double mhz = p.find("mhz") ? p.find("mhz")->d() : 0;
+          set_tuned(a, mhz, kind == "hdzero" ? 1 : 0);
+          a.radio.watch(mhz, kind_of(a.st));
           a.page = 0;
-          say(a, fmt(L"守频 %.0f MHz", p.find("mhz")->d()));
+          say(a, fmt(L"守频 %s %.1f MHz", tuned_name(a.st).c_str(), mhz));
         }
         y += 22;
       }
@@ -768,6 +852,7 @@ void paint_sidebar(App &a, HDC dc, const RECT &side) {
       const bool active = int(&c - chs.data()) == a.st.channel;
       if (ui_chip(ui, r, ui_w(c.name), active)) {
         a.st.channel = int(&c - chs.data());
+        a.st.tuned_mhz = 0;  // the chip's own frequency, not a scan's measurement
         if (a.radio.open() && (st.find("mode") && std::string(st.find("mode")->s()) == "watch")) watch_now(a);
       }
       i++;
@@ -978,7 +1063,7 @@ void paint(App &a) {
     x += 102;
 
     const js::Value st = a.radio.status();
-    std::wstring right = channel_name(a.st) + fmt(L"  %.0f MHz", channel_mhz(a.st));
+    std::wstring right = tuned_name(a.st) + fmt(L"  %.1f MHz", tuned_mhz(a.st));
     if (a.radio.open() && st.find("mode")) {
       right += L"   ";
       right += ui_w(st.find("mode")->s());
@@ -1165,6 +1250,7 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
       }
       if (!a->radio.open() && a->page == 1) a->radio.want_spectrum(false, a->st.span_lo, a->st.span_hi);
       if (a->page == 1 && a->radio.open()) a->radio.want_spectrum(true, a->st.span_lo, a->st.span_hi);
+      follow_radio(*a);
       // fps
       const double t = now_s();
       if (t - a->fps_t0 >= 1.0) {
