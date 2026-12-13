@@ -6,6 +6,10 @@
 
 ![画面页](fpvdroid-win/dist/screenshots/1-picture.png)
 
+全屏（`F11` / 双击画面 / 顶栏「全屏」）：
+
+![全屏](fpvdroid-win/dist/screenshots/4-fullscreen.png)
+
 | 频谱 | 日志 |
 | --- | --- |
 | ![频谱页](fpvdroid-win/dist/screenshots/2-spectrum.png) | ![日志页](fpvdroid-win/dist/screenshots/3-log.png) |
