@@ -69,6 +69,26 @@ def newest(paths):
     return max((os.path.getmtime(p) for p in paths if os.path.exists(p)), default=0)
 
 
+def header_deps(src, flags):
+    """Every header reachable from a source: its own directory plus each -I directory."""
+    dirs = [os.path.dirname(src)]
+    for i, f in enumerate(flags):
+        if f == "-I" and i + 1 < len(flags):
+            dirs.append(flags[i + 1])
+        elif f.startswith("-I") and len(f) > 2:
+            dirs.append(f[2:])
+    seen, out = set(), []
+    for d in dirs:
+        d = os.path.abspath(d) if not os.path.isabs(d) else d
+        if d in seen or not os.path.isdir(d):
+            continue
+        seen.add(d)
+        for n in os.listdir(d):
+            if n.endswith((".h", ".hpp", ".hh")):
+                out.append(os.path.join(d, n))
+    return out
+
+
 def build(name, sources, flags, deps=(), lang=None):
     out = os.path.join(OBJ, name)
     os.makedirs(out, exist_ok=True)
@@ -81,7 +101,7 @@ def build(name, sources, flags, deps=(), lang=None):
             bad += 1
             continue
         obj = os.path.join(out, re.sub(r"[^A-Za-z0-9_.-]", "_", src.replace(PROJECT, "").lstrip("\\/")) + ".obj")
-        if os.path.exists(obj) and os.path.getmtime(obj) > newest([src] + list(deps)):
+        if os.path.exists(obj) and os.path.getmtime(obj) > newest([src] + list(deps) + header_deps(src, flags)):
             objs.append(obj)
             continue
         is_c = src.endswith(".c") if lang is None else lang == "c"

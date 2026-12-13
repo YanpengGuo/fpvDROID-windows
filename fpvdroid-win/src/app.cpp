@@ -168,6 +168,10 @@ struct App {
   bool autoscan = false;    // --scan: scan once the radio is open and its settings are applied
   std::string exe_dir;
 
+  bool fullscreen = false;  // picture-only mode: no title bar, no toolbar, no sidebar, no status line
+  RECT fs_rect{};
+  LONG fs_style = 0;
+
   js::Value status;
   std::string cur_freq_text;
 };
@@ -895,6 +899,31 @@ void paint_sidebar(App &a, HDC dc, const RECT &side) {
 
 // ---------------------------------------------------------------- frame
 
+// Full screen for the picture. The window keeps its restored geometry and style so coming back is exact.
+void toggle_fullscreen(App &a) {
+  if (!a.hwnd) return;
+  if (!a.fullscreen) {
+    GetWindowRect(a.hwnd, &a.fs_rect);
+    a.fs_style = GetWindowLongW(a.hwnd, GWL_STYLE);
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    const HMONITOR mon = MonitorFromWindow(a.hwnd, MONITOR_DEFAULTTONEAREST);
+    if (!GetMonitorInfoW(mon, &mi)) return;
+    SetWindowLongW(a.hwnd, GWL_STYLE, (a.fs_style & ~WS_OVERLAPPEDWINDOW) | WS_POPUP);
+    SetWindowPos(a.hwnd, HWND_TOP, mi.rcMonitor.left, mi.rcMonitor.top,
+                 mi.rcMonitor.right - mi.rcMonitor.left, mi.rcMonitor.bottom - mi.rcMonitor.top,
+                 SWP_FRAMECHANGED | SWP_SHOWWINDOW);
+    a.fullscreen = true;
+  } else {
+    SetWindowLongW(a.hwnd, GWL_STYLE, a.fs_style);
+    SetWindowPos(a.hwnd, nullptr, a.fs_rect.left, a.fs_rect.top, a.fs_rect.right - a.fs_rect.left,
+                 a.fs_rect.bottom - a.fs_rect.top, SWP_FRAMECHANGED | SWP_NOZORDER | SWP_SHOWWINDOW);
+    a.fullscreen = false;
+  }
+  GetClientRect(a.hwnd, &a.client);
+  InvalidateRect(a.hwnd, nullptr, FALSE);
+}
+
 void paint(App &a) {
   RECT c = a.client;
   const int w = c.right - c.left, h = c.bottom - c.top;
@@ -909,6 +938,19 @@ void paint(App &a) {
   ui.down = a.mouse_down;
 
   ui_fill(dc, c, a.theme.bg);
+
+  if (a.fullscreen) {
+    RECT full{0, 0, w, h};
+    paint_picture(a, dc, full);
+    const std::wstring hint = L"Esc 退出全屏   F11 切回窗口";
+    const int hint_w = ui_text_w(dc, hint, 12);
+    ui_text(dc, full.right - hint_w - 18, full.bottom - 26, hint, 12, RGB(92, 100, 110));
+    ui.has_click = false;
+    HDC win = GetDC(a.hwnd);
+    BitBlt(win, 0, 0, w, h, dc, 0, 0, SRCCOPY);
+    ReleaseDC(a.hwnd, win);
+    return;
+  }
 
   // toolbar
   RECT tb{0, 0, w, 44};
@@ -931,6 +973,9 @@ void paint(App &a) {
     x += 102;
     if (ui_button(ui, RECT{x, 9, x + 96, 35}, L"守频", false, a.radio.open())) watch_now(a);
     x += 108;
+    if (ui_button(ui, RECT{x, 9, x + 96, 35}, L"全屏", false, a.page == 0))
+      PostMessageW(a.hwnd, WM_APP + 7, 0, 0);  // not from inside the paint: the resize would be dropped
+    x += 102;
 
     const js::Value st = a.radio.status();
     std::wstring right = channel_name(a.st) + fmt(L"  %.0f MHz", channel_mhz(a.st));
@@ -1031,6 +1076,13 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (a->mouse_down) InvalidateRect(hwnd, nullptr, FALSE);
       }
       return 0;
+    case WM_LBUTTONDBLCLK: {
+      if (!a) return 0;
+      const int sb = std::clamp(int(a->client.right - a->client.left) / 4, 348, 384);
+      if (a->fullscreen || (a->page == 0 && GET_X_LPARAM(lp) < a->client.right - sb))
+        toggle_fullscreen(*a);
+      return 0;
+    }
     case WM_LBUTTONDOWN:
       if (a) {
         a->mouse_down = true;
@@ -1123,6 +1175,9 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
       }
       return 0;
     }
+    case WM_APP + 7:
+      if (a) toggle_fullscreen(*a);
+      return 0;
     case WM_KEYDOWN: {
       if (!a) return 0;
       switch (wp) {
@@ -1134,6 +1189,15 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case '1': a->page = 0; break;
         case '2': a->page = 1; a->radio.want_spectrum(true, a->st.span_lo, a->st.span_hi); break;
         case '3': a->page = 2; break;
+        case VK_F11:
+          toggle_fullscreen(*a);
+          return 0;
+        case VK_ESCAPE:
+          if (a->fullscreen) {
+            toggle_fullscreen(*a);
+            return 0;
+          }
+          break;
         default: break;
       }
       InvalidateRect(hwnd, nullptr, FALSE);
