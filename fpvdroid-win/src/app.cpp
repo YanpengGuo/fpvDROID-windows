@@ -41,8 +41,90 @@ struct Settings {
   bool app_gain = true;
   bool blind_spot = true;
   double span_lo = 5645, span_hi = 5945;
+  int spec_system = 0;  // what the Spectrum tab marks: 0 analog, 1-3 DJI (V1/V2, O3, O4), 4 HDZero
   int page = 0;  // 0 picture, 1 spectrum, 2 log
 };
+
+// ---------------------------------------------------------------- digital channel plans
+//
+// The channels the Spectrum tab can mark instead of the analog bands: DJI's (one of its models) or HDZero's. Same
+// frequencies and names as the Android app's Plans.kt, which take them from what the makers publish. A DJI signal is
+// recognised on the tab (radio/dsp/digital.cpp: its 2.5 ms TDD frame), named after the channel it sits on and never
+// watched: its link is encrypted and carries no analog picture, so there is nothing to tune for. HDZero's are real
+// channels, which the scan and the watch do use (kp::kHdzChannels).
+struct TickCh {
+  std::wstring name;
+  double mhz = 0;
+  bool wide = false;  // one of DJI's 40 MHz and wider modes, which it numbers apart from the narrow ones
+};
+struct DjiModel {
+  const wchar_t *title;
+  std::vector<TickCh> ch;
+};
+
+const std::vector<DjiModel> &dji_models() {
+  static const std::vector<DjiModel> m = {
+      // DJI FPV System (goggles V1/V2, Air Unit, Vista): 20 MHz channels at 25 Mbps; at 50 Mbps a channel takes 40 MHz
+      // and CH1-CH3 sit on the 25 Mbps CH2, CH4 and CH6 (Oscar Liang's chart; DJI publishes only the 25 Mbps table).
+      {L"DJI V1/V2",
+       {{L"CH1", 5660}, {L"CH2", 5695}, {L"CH3", 5735}, {L"CH4", 5770}, {L"CH5", 5805}, {L"CH6", 5878},
+        {L"CH7", 5914}, {L"CH8", 5839},
+        {L"CH1 50M", 5695, true}, {L"CH2 50M", 5770, true}, {L"CH3 50M", 5878, true}, {L"CH8 50M", 5839, true}}},
+      // O3 Air Unit: three channels at 20 or 10 MHz, one at 40 (DJI calls it Channel 1 too).
+      {L"DJI O3", {{L"CH1", 5768.5}, {L"CH2", 5804.5}, {L"CH3", 5839.5}, {L"40M", 5794.5, true}}},
+      // O4 Air Unit: channels 2 and 3 moved from the O3's; one at 40 or 60 MHz.
+      {L"DJI O4", {{L"CH1", 5768.5}, {L"CH2", 5789.5}, {L"CH3", 5814.5}, {L"40/60M", 5794.5, true}}},
+  };
+  return m;
+}
+
+// The channels of the plan on show, in the order the tab marks them.
+std::vector<TickCh> tick_channels(const Settings &st) {
+  std::vector<TickCh> v;
+  if (st.spec_system == 0) {
+    for (const auto &c : kp::fpv_channels()) v.push_back({ui_w(c.name), c.mhz, false});
+  } else if (st.spec_system <= 3) {
+    for (const auto &c : dji_models()[size_t(st.spec_system - 1)].ch) v.push_back(c);
+  } else {
+    for (const auto &c : kp::kHdzChannels) v.push_back({ui_w(c.name), c.hz / 1e6, false});
+  }
+  return v;
+}
+
+const wchar_t *tick_title(const Settings &st) {
+  if (st.spec_system == 0) return L"";
+  if (st.spec_system <= 3) return dji_models()[size_t(st.spec_system - 1)].title;
+  return L"HDZero";
+}
+
+// The channel of the plan on show that a signal at mhz, width_mhz wide, sits on (within 5 MHz), or "" for none: DJI
+// gives the same frequency another number in another mode, so a signal 30 MHz or wider is on a wide one.
+std::wstring channel_on(const Settings &st, double mhz, double width_mhz) {
+  const bool wide = width_mhz >= 30.0;
+  const TickCh *best = nullptr;
+  double bd = 5.0;
+  for (const auto &c : tick_channels(st)) {
+    if (st.spec_system >= 1 && st.spec_system <= 3 && c.wide != wide) continue;
+    const double d = std::fabs(c.mhz - mhz);
+    if (d < bd) {
+      bd = d;
+      best = &c;
+    }
+  }
+  return best ? best->name : std::wstring();
+}
+
+// Is anything of the sweep's picture on the air at mhz?
+bool signal_at(const js::Value *signals, double mhz) {
+  if (!signals) return false;
+  for (size_t i = 0; i < signals->size(); i++) {
+    const js::Value &s = signals->at(i);
+    const double l = s.find("lo_mhz") ? s.find("lo_mhz")->d() : 0;
+    const double h = s.find("hi_mhz") ? s.find("hi_mhz")->d() : 0;
+    if (mhz >= l - 1.0 && mhz <= h + 1.0) return true;
+  }
+  return false;
+}
 
 struct App {
   HWND hwnd = nullptr;
@@ -136,6 +218,7 @@ void load_settings(Settings &s, const std::string &dir) {
     else if (k == "blind_spot") s.blind_spot = v != 0;
     else if (k == "span_lo") s.span_lo = v;
     else if (k == "span_hi") s.span_hi = v;
+    else if (k == "spec_system") s.spec_system = int(v);
     else if (k == "page") s.page = int(v);
   }
   std::fclose(f);
@@ -151,7 +234,8 @@ void save_settings(const Settings &s, const std::string &dir) {
   std::fprintf(f, "offset=%d\nosd=%d\ncomb=%d\nsmooth=%d\nstrips=%d\nconceal=%d\n", int(s.offset), int(s.osd),
                int(s.comb), int(s.smooth), int(s.strips), int(s.conceal));
   std::fprintf(f, "app_gain=%d\nblind_spot=%d\n", int(s.app_gain), int(s.blind_spot));
-  std::fprintf(f, "span_lo=%.0f\nspan_hi=%.0f\npage=%d\n", s.span_lo, s.span_hi, s.page);
+  std::fprintf(f, "span_lo=%.0f\nspan_hi=%.0f\nspec_system=%d\npage=%d\n", s.span_lo, s.span_hi, s.spec_system,
+               s.page);
   std::fclose(f);
 }
 
@@ -425,18 +509,27 @@ void paint_spectrum(App &a, HDC dc, const RECT &area) {
     DeleteObject(pen);
   }
 
-  // channel ticks
-  const auto &chs = kp::fpv_channels();
-  for (const auto &c : chs) {
-    if (c.mhz < lo || c.mhz > hi) continue;
-    const int x = plot.left + int((c.mhz - lo) / (hi - lo) * (plot.right - plot.left));
+  // channel ticks: the analog bands', or a digital system's channels when one is picked on the sidebar
+  const js::Value *signals = sp.find("signals");
+  const std::vector<TickCh> ticks = tick_channels(a.st);
+  int labelled = -4096;
+  for (const auto &t : ticks) {
+    if (t.mhz < lo || t.mhz > hi) continue;
+    const int x = plot.left + int((t.mhz - lo) / (hi - lo) * (plot.right - plot.left));
+    const bool lit = signal_at(signals, t.mhz);
     RECT tick{x, plot.top, x + 1, plot.bottom};
-    ui_fill(dc, tick, RGB(38, 44, 52));
-    if (x % 2) ui_text(dc, x - 6, plot.bottom + 2, ui_w(c.name), 9, RGB(120, 130, 142));
+    ui_fill(dc, tick, lit ? RGB(92, 116, 132) : RGB(50, 58, 68));
+    const COLORREF tc = lit ? RGB(160, 215, 245) : RGB(132, 143, 156);
+    const int tw = ui_text_w(dc, t.name, 9);
+    if (x - labelled >= 6) {
+      ui_text(dc, x - tw / 2, plot.bottom + 2, t.name, 9, tc);
+      labelled = x + tw / 2;
+    }
   }
+  if (const wchar_t *ti = tick_title(a.st); ti && *ti)
+    ui_text(dc, plot.left, area.top + 6, std::wstring(L"刻度 ") + ti, 11, a.theme.dim);
 
   // signals heard
-  const js::Value *signals = sp.find("signals");
   if (signals) {
     for (size_t i = 0; i < signals->size(); i++) {
       const js::Value &s = signals->at(i);
@@ -453,7 +546,9 @@ void paint_spectrum(App &a, HDC dc, const RECT &area) {
       else if (kind == "wifi") c = RGB(120, 200, 140);
       RECT band{x0, plot.top, std::max(x1, x0 + 2), plot.top + 4};
       ui_fill(dc, band, c);
-      if (x1 - x0 > 24) ui_text(dc, x0 + 2, plot.top + 6, ui_w(s.find("label") ? s.find("label")->s() : ""), 10, c);
+      std::wstring lab = ui_w(s.find("label") ? s.find("label")->s() : "");
+      if (const std::wstring ch = channel_on(a.st, (slo + shi) / 2, shi - slo); !ch.empty()) lab += L" " + ch;
+      if (x1 - x0 > 24) ui_text(dc, x0 + 2, plot.top + 6, lab, 10, c);
     }
   }
 
@@ -557,6 +652,26 @@ void paint_sidebar(App &a, HDC dc, const RECT &side) {
       ui_text_in(dc, RECT{x, y, x + w, y + 34}, ui_w(err), 11, a.theme.bad, DT_LEFT | DT_WORDBREAK);
       y += 36;
     }
+  }
+
+  // what the Spectrum tab marks: its ticks are the analog bands' or a digital system's channels
+  y = section(dc, a.theme, x, y, w, L"频谱刻度");
+  {
+    const wchar_t *names[5] = {L"模拟", L"V1V2", L"O3", L"O4", L"HDZ"};
+    const int half = (w - 8) / 2;
+    for (int i = 0; i < 5; i++) {
+      const int col = i % 2, row = i / 2;
+      RECT r{x + col * (half + 8), y + row * 26, x + col * (half + 8) + half, y + row * 26 + 22};
+      if (ui_chip(ui, r, names[i], a.st.spec_system == i)) {
+        a.st.spec_system = i;
+        say(a, std::wstring(L"频谱刻度：") + names[i]);
+      }
+    }
+    y += 3 * 26;
+    ui_text(dc, x, y, L"只改频谱页刻度", 10, a.theme.dim);
+    y += 16;
+    ui_text(dc, x, y, L"HDZ = HDZero", 10, a.theme.dim);
+    y += 16;
   }
 
   // modes
