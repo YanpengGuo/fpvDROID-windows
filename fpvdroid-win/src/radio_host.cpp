@@ -117,7 +117,9 @@ std::string probe_rtl() {
     if (libusb_get_device_descriptor(list[i], &d) != 0) continue;
     const bool realtek = d.idVendor == 0x0bda &&
                          (d.idProduct == 0x8812 || d.idProduct == 0x8811 || d.idProduct == 0x8813 ||
-                          d.idProduct == 0x8821 || d.idProduct == 0x8822 || d.idProduct == 0x8814);
+                          d.idProduct == 0x8821 || d.idProduct == 0x8822 || d.idProduct == 0x8814 ||
+                          d.idProduct == 0xb812 || d.idProduct == 0xa812 || d.idProduct == 0xc811 ||
+                          d.idProduct == 0xc820);
     if (!realtek) continue;
     char buf[32];
     std::snprintf(buf, sizeof buf, "0bda:%04x", d.idProduct);
@@ -129,11 +131,9 @@ std::string probe_rtl() {
   libusb_exit(ctx);
   if (found)
     return "检测到 Realtek 无线芯片（" + ids +
-           "），但它没有可用的 WinUSB 接口。用 Zadig 选中它、把驱动替换为 WinUSB，再点"
-           "「打开适配器」。如果程序刚把适配器从 USB 2 切到 USB 3（或你刚重新插过），Windows 有可能又把"
-           "Realtek 自带的网卡驱动挂上去——运行随附的「修复驱动.bat」（右键以管理员身份运行）把 WinUSB"
-           "绑回来，再点一次「打开适配器」。";
-  return "没有检测到 0bda:8812/8821/8822 设备。确认适配器已插好、换一个 USB3 口、必要时换短线。";
+           "），但它当前没有 WinUSB 接口——Windows 把网卡驱动挂上去了。再点一次「打开适配器」，"
+           "程序会自己申请一次管理员权限把 WinUSB 绑回来（UAC 上点「是」，之后全自动）。";
+  return "没有检测到 0bda:b812（RTL8812BU）设备。确认适配器已插好、换一个 USB3 口、必要时换短线。";
 }
 
 namespace {
@@ -182,12 +182,17 @@ RtlInfo find_rtl() {
 // the chip through WinUSB, so nobody performs that switch and a 5 Gbit/s link
 // sits at 480 Mbit/s — devourer then caps continuous streaming at 5 MS/s, which
 // is too slow for a video link. Flip it here, exactly as the Linux side does.
-bool ensure_superspeed() {
+// Three states, not a bool: "the adapter is not on the bus yet" (it is being
+// rebound, or re-enumerating after the switch) must not be confused with "it is
+// here and it stayed on USB 2" - see the caller.
+enum class UsbSpeed { Unknown, Usb2, Usb3 };
+
+UsbSpeed ensure_superspeed() {
   const RtlInfo a = find_rtl();
-  if (!a.found) return false;  // devourer reports the missing adapter itself
+  if (!a.found) return UsbSpeed::Unknown;  // mid-rebind: ask again next pass
   if (a.speed >= LIBUSB_SPEED_SUPER) {
     KP_LOGI("usb: adapter already on USB 3 (5 Gbit/s)");
-    return true;
+    return UsbSpeed::Usb3;
   }
   KP_LOGI("usb: adapter is on USB 2 (480 Mbit/s, port %s) - switching it to USB 3", a.port.c_str());
   std::string detail;
@@ -195,20 +200,20 @@ bool ensure_superspeed() {
   KP_LOGI("usb: switch request -> %s %s", wsdr::usb3_switch_name(r), detail.c_str());
   if (r == wsdr::Usb3Switch::AlreadyTried) {
     KP_LOGW("usb: a switch was already attempted since power-up (port or cable without USB 3 lanes?)");
-    return false;
+    return UsbSpeed::Usb2;
   }
-  if (r != wsdr::Usb3Switch::Requested) return false;
+  if (r != wsdr::Usb3Switch::Requested) return UsbSpeed::Usb2;
   // The device disconnects and re-enumerates as a SuperSpeed device.
-  for (int i = 0; i < 20; i++) {
-    Sleep(250);
+  for (int i = 0; i < 30; i++) {
+    Sleep(100);
     const RtlInfo b = find_rtl();
     if (b.found && b.speed >= LIBUSB_SPEED_SUPER) {
       KP_LOGI("usb: now on USB 3 (5 Gbit/s) - continuous rate up to 40 MS/s");
-      return true;
+      return UsbSpeed::Usb3;
     }
   }
   KP_LOGW("usb: still on USB 2 after the switch - using the USB 2 rate (5 MS/s)");
-  return false;
+  return UsbSpeed::Usb2;
 }
 
 
@@ -225,6 +230,37 @@ bool transient_open_error(const std::string &m) {
   for (const char *k : {"NOT_SUPPORTED", "ERROR_IO", "NOT_FOUND", "NO_DEVICE", "ACCESS", "BUSY", "PIPE"})
     if (m.find(k) != std::string::npos) return true;
   return false;
+}
+
+// Which service is Windows using for the adapter right now? "WINUSB" means we
+// can open it; anything else ("RTWLANU", ...) means the net driver took it and
+// rebinding is needed. Read from the enum key: milliseconds, no CIM.
+std::wstring driver_service_of_rtl() {
+  HKEY base = nullptr;
+  if (RegOpenKeyExW(HKEY_LOCAL_MACHINE,
+                    L"SYSTEM\\CurrentControlSet\\Enum\\USB\\VID_0BDA&PID_B812", 0, KEY_READ,
+                    &base) != ERROR_SUCCESS)
+    return std::wstring();
+  std::wstring svc;
+  for (DWORD i = 0; i < 16; i++) {
+    wchar_t name[256];
+    DWORD n = (DWORD)(sizeof name / sizeof name[0]);
+    if (RegEnumKeyExW(base, i, name, &n, nullptr, nullptr, nullptr, nullptr) != ERROR_SUCCESS) break;
+    HKEY k = nullptr;
+    if (RegOpenKeyExW(base, name, 0, KEY_READ, &k) != ERROR_SUCCESS) continue;
+    wchar_t buf[128];
+    DWORD cb = (DWORD)sizeof buf;
+    DWORD type = 0;
+    if (RegQueryValueExW(k, L"Service", nullptr, &type, (LPBYTE)buf, &cb) == ERROR_SUCCESS &&
+        (type == REG_SZ || type == REG_EXPAND_SZ) && cb >= sizeof(wchar_t)) {
+      svc.assign(buf, cb / sizeof(wchar_t) - 1);
+      RegCloseKey(k);
+      break;
+    }
+    RegCloseKey(k);
+  }
+  RegCloseKey(base);
+  return svc;
 }
 
 bool start_driver_helper(int watch_s) {
@@ -250,7 +286,7 @@ bool start_driver_helper(int watch_s) {
   sei.lpParameters = args.c_str();
   sei.nShow = SW_HIDE;
   if (!ShellExecuteExW(&sei)) {
-    KP_LOGW("usb: driver helper did not start (win32=%lu) - run 修复驱动.bat by hand", GetLastError());
+    KP_LOGW("usb: driver helper did not start (win32=%lu) - 兜底：手动运行 修复驱动.bat", GetLastError());
     return false;
   }
   KP_LOGI("usb: driver helper started - it rebinds WinUSB whenever the adapter re-enumerates");
@@ -263,7 +299,8 @@ std::string explain_open_error(const std::string &what) {
   if (has("NOT_SUPPORTED")) {
     const std::string hint = probe_rtl();
     if (!hint.empty()) return hint;
-    return "未找到可用的 RTL8812BU：用 Zadig 把它的驱动换成 WinUSB 后再试。";
+    return "未找到可用的 RTL8812BU：再点一次「打开适配器」，程序会自动申请管理员权限把 WinUSB 绑回来"
+           "（UAC 上点「是」）。";
   }
   if (has("NOT_FOUND") || has("NO_DEVICE") || has("not found"))
     return "没有发现 RTL8812BU：检查 USB 线、换一个 USB3 口、确认适配器供电正常。";
@@ -291,12 +328,37 @@ void RadioHost::open_async() {
   _worker = std::thread([this] {
     bool helper = false;      // the elevated rebinder is running
     bool super = false;       // the adapter is already on USB 3
+    bool super_tried = false; // the USB2 -> USB3 switch is attempted once only
+    bool helper_tried = false;// admin was already asked for (do not ask twice)
     std::string last;         // why the last attempt failed
+    const unsigned long long t_open = GetTickCount64();
     try {
       kp::set_log_debug(false);
-      for (int attempt = 0; attempt < 60; attempt++) {
+      {
+        // Windows ranks its Realtek net driver above our WinUSB package, so after
+        // any re-enumeration the adapter can come back unopenable. Ask for admin
+        // before the first attempt rather than after it fails: one UAC, earlier.
+        const std::wstring drv = driver_service_of_rtl();
+        if (!drv.empty() && _wcsicmp(drv.c_str(), L"WINUSB") != 0) {
+          const std::string s(drv.begin(), drv.end());
+          KP_LOGW("usb: adapter is on the \"%s\" driver - requesting admin up front", s.c_str());
+          helper_tried = true;
+          helper = start_driver_helper(35);
+          if (helper) {
+            std::lock_guard<std::mutex> lk(_sm);
+            _error = "适配器当前挂在网卡驱动上，正在自动重绑 WinUSB（在弹出的 UAC 上点「是」）…";
+          }
+        }
+      }
+      for (int attempt = 0; attempt < 200; attempt++) {
         // USB 2 -> USB 3 before anything opens the chip (see ensure_superspeed).
-        if (!super) super = ensure_superspeed();
+        if (!super && !super_tried) {
+          // Only give up on the switch when the adapter was there and stayed on
+          // USB 2. While it is being rebound, find_rtl() sees nothing: retry.
+          const UsbSpeed sp = ensure_superspeed();
+          if (sp == UsbSpeed::Usb3) super = true;
+          else if (sp == UsbSpeed::Usb2) super_tried = true;
+        }
         try {
           auto radio = std::make_unique<kp::Radio>([this](const kp::Frame &f) {
             static std::atomic<uint64_t> n{0};
@@ -307,6 +369,7 @@ void RadioHost::open_async() {
             std::lock_guard<std::mutex> lk(_rm);
             _radio = std::move(radio);
           }
+          KP_LOGI("usb: adapter opened in %.2f s", (GetTickCount64() - t_open) / 1000.0);
           _open = true;
           last.clear();
           {
@@ -318,17 +381,18 @@ void RadioHost::open_async() {
           last = e.what();
           if (!transient_open_error(last)) break;  // a real error: retrying will not help
           KP_LOGW("usb: open refused by the driver (%s) - retrying", last.c_str());
-          if (!helper && last.find("NOT_SUPPORTED") != std::string::npos) {
+          if (!helper && !helper_tried && last.find("NOT_SUPPORTED") != std::string::npos) {
+            helper_tried = true;
             // Windows took the adapter back after a re-enumeration. Ask for
             // admin once; the helper keeps rebinding while we retry.
             helper = start_driver_helper(35);
             if (!helper) break;
             {
               std::lock_guard<std::mutex> lk(_sm);
-              _error = "已请求管理员权限重绑 WinUSB（请在弹出的 UAC 上点「是」），随后自动继续…";
+              _error = "正在自动重绑 WinUSB（在弹出的 UAC 上点「是」），随后自动继续…";
             }
           }
-          Sleep(700);
+          Sleep(200);
         }
       }
       if (!_open && !last.empty()) {

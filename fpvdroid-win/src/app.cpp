@@ -715,7 +715,7 @@ void paint_sidebar(App &a, HDC dc, const RECT &side) {
         say(a, L"适配器已关闭");
       } else {
         a.radio.open_async();
-        say(a, L"正在打开适配器（约 5 秒）…");
+        say(a, L"正在打开适配器…");
       }
     }
     RECT b2{b.right + 8, y, x + w, y + 30};
@@ -1102,7 +1102,7 @@ void paint(App &a) {
     } else if (a.radio.opening()) {
       left = L"正在打开适配器…";
     } else if (!a.radio.open()) {
-      left = L"未连接：插上 RTL8812BU，用 Zadig 绑定 WinUSB，再点「打开适配器」";
+      left = L"未连接：插上 RTL8812BU，点「打开适配器」（驱动不对会自动重绑）";
     } else {
       left = L"就绪";
     }
@@ -1220,7 +1220,7 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         a->autostart = false;
         if (!a->radio.open() && !a->radio.opening()) {
           a->radio.open_async();
-          say(*a, L"正在打开适配器（约 5 秒）…");
+          say(*a, L"正在打开适配器…");
         }
       }
       if (a->autowatch > 0.0 && a->radio.open()) {

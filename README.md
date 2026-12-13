@@ -28,17 +28,14 @@
 > 只支持 8812BU/8822B 这一支。8812AU、8821CU、RTL-SDR 棒都不行。
 > 8812CU/8812EU（8822C）的代码路径也编进了 exe，但未在真机验证。
 
-## 2. 安装（三步）
+## 2. 安装（两步）
 
-1. 把 `fpvDROID-win64.zip` 解压到一个固定目录，例如 `D:\fpvDROID\`（`assets\` 必须跟 exe 同级）。
-2. **把网卡驱动换成 WinUSB**（只需做一次），两种办法任选：
-   * 双击随包的 **`修复驱动.bat`**：自动在 `C:\Windows\INF\oem*.inf` 里找带 `VID_0BDA&PID_B812` 的 WinUSB 包，提权重绑，结果显示在控制台并写进 `tools\driver-fix.log`。
-   * 或手动用 [Zadig](https://zadig.akeo.ie/)：`Options → List All Devices` → 选 **RTL8812BU**（有 `Interface 0` 子项就选它）→ 目标驱动 **WinUSB** → `Replace Driver`，等 10~30 秒。
-   
-   成功后设备会从「网络适配器」消失，出现在「通用串行总线设备」下。
-3. 双击 `fpvDROID.exe`，点右上角 **「打开适配器」**，等约 5 秒（要往芯片里灌固件）。
-   
-   > 冷插后如果设备已经被 Realtek 网卡驱动抢走，程序会弹一次 **UAC**：点「是」，它自己把驱动绑回 WinUSB 并继续（v1.0.3 起不用再手动双击 bat）。
+1. 把 `fpvDROID-win64.zip` 解压到一个固定目录，例如 `D:\fpvDROID\`（`assets\`、`tools\` 必须跟 exe 同级）。
+2. 双击 `fpvDROID.exe`，点右上角 **「打开适配器」**。
+
+**驱动不用你自己换。** 设备插着的时候 Windows 常把它交给 Realtek 自带的网卡驱动，程序一发现就打不开；这时它会自己申请一次 **UAC**——点「是」，它就在后台把 WinUSB 绑回来，然后继续往下走，整个过程通常 2~3 秒（多出来的时间是往芯片里灌固件和配 PHY）。之后只要驱动被抢走再点一次「打开适配器」，同样是一次「是」就完事。
+
+> 手动兜底只留给自动重绑失败的情况（UAC 被拒、系统里没有可用的 WinUSB 包）：双击随包的 **`修复驱动.bat`**，或用 [Zadig](https://zadig.akeo.ie/)：`Options → List All Devices` → 选 **RTL8812BU** → 目标驱动 **WinUSB** → `Replace Driver`。绑好后设备会从「网络适配器」消失，出现在「通用串行总线设备」下。
 
 打开成功后状态变成 `已连接 · RTL8812BU · USB3`，点「扫描」或选频道 →「守频」就有画面了。
 
@@ -92,13 +89,13 @@
 | 现象 | 原因 / 处理 |
 | --- | --- |
 | `没有检测到 0bda:8812/8821/8822 设备` | 网卡没插好、插在 USB2 口、或者线是充电线。换口换线。 |
-| `检测到 Realtek 无线芯片…但没有可用的 WinUSB 接口` | 驱动还是 Realtek 原厂驱动。按第 2 步用 Zadig 换成 WinUSB。 |
+| `检测到 Realtek 无线芯片…` | 驱动还是 Realtek 原厂驱动。再点一次「打开适配器」，程序会自己提权重绑（UAC 点「是」）；连续失败才用 Zadig 手动换。 |
 | `设备被占用或没有权限` | 有别的程序（SDR 软件、虚拟机 USB 直通、Android 端程序）占着它。关掉再打开。 |
 | `固件上传超时` | 多为 USB2 口 / 劣质线。换 USB3 口和短线。 |
 | `适配器已连上，但驱动拒绝为它建立通道` | 芯片型号不在当前版本的支持里，或被别的程序占着。`fpvDROID.log` 里紧跟着的 `devourer [...]` 行会写明具体原因。v1.0.1 已修掉 8822B 被判「未编译支持」的问题。 |
 | USB 口明明是 3.0，设备却是 2.0（480 Mbit/s） | 8812BU 冷插默认以 USB2 枚举，这是芯片行为不是接口问题：切 USB3 要驱动写 `PAD_CTRL2` 的 `USB23_SW_MODE`，Windows 上没人替你做。v1.0.2 起程序在打开适配器时自动切换，日志出现 `Running USB bus at 5000MBit/s` 才算切成。切不过去就是口不是真 USB3、或线缺 SS 线对。 |
 | 状态行写 `RTL8812BU`，日志和文档里又是 `8822B` | 同一颗芯片的两个名字。die 的 `SYS_CFG2` chip-id 是 `0x0a`（8822B，Jaguar2 2T2R 11ac），Realtek 把 WiFi-only 那一支包成 **RTL8812BU** 卖，带蓝牙的才叫 8822BU；Windows 自己的驱动对同一个 `USB\VID_0BDA&PID_B812` 也写「Realtek 8812BU Wireless LAN 802.11ac USB NIC」。界面用商品名，日志用芯片名，排查时两边对得上就行。 |
-| 切完 USB3 后报 `LIBUSB_ERROR_NOT_SUPPORTED`，或驱动又变回 `netrtlwlanu.inf` | 切模式会让设备重新枚举一次，Windows 会重新给设备排名，Realtek 自带网卡驱动常常抢赢（我们的 WinUSB 包是 2012 年的，它是 2019 年的）。**v1.0.3 起不用手动处理**：程序在打开失败时会申请一次管理员权限，起 `tools\fix-driver.ps1 -Watch 35` 在后台盯着，设备一被抢走就绑回 WinUSB，程序同时每 700 ms 重试，最多 60 次，成功即自动连上——你只需要在 UAC 上点一次「是」。手动兜底仍然是双击 **`修复驱动.bat`**。 |
+| 切完 USB3 后报 `LIBUSB_ERROR_NOT_SUPPORTED`，或驱动又变回 `netrtlwlanu.inf` | 切模式会让设备重新枚举一次，Windows 会重新给设备排名，Realtek 自带网卡驱动常常抢赢（我们的 WinUSB 包是 2012 年的，它是 2019 年的）。**全自动处理**：点「打开适配器」时程序先读注册表看设备现在挂在哪个驱动上，发现不是 WinUSB 就直接申请一次管理员权限，起 `tools\fix-driver.ps1 -Watch 35` 在后台盯着，设备一被抢走就绑回 WinUSB，程序同时每 200 ms 重试，成功即自动连上——你只需要在 UAC 上点一次「是」。手动兜底仍然是双击 **`修复驱动.bat`**。 |
 | 每次打开都弹 UAC 正常吗 | 重绑驱动属于系统安装操作，必须管理员权限。v1.0.3 只在「设备真的被抢走」时才弹，一次冷插一次；同一个 USB3 口绑好之后再次打开不会再弹（日志里是 `usb: adapter already on USB 3`）。 |
 | USB3 下频谱扫不完、日志刷 `short (3 of 4 parts)` / `stray bank` / `dropped` | 这是芯片 C2H 在**某些 xHCI 控制器**上楔死的已知问题（上游实测同理，同一台机上只有个别口是好的）。换机器上另一个 USB3 口（优先直连 CPU 的 Type-C / 雷电口），或外接 PCIe USB3 卡；换到好口后 `fpvDROID.log` 里不该再刷这些行。 |
 | 频谱有曲线、但画面一直「未锁定」 | **先看 `fpvDROID.log` 里 `radio: watch … MHz`**：如果它不是你的频点（v1.0.3 及以前是 `watch 0.006 MHz`），那是单位 bug，升级到 v1.0.4 即修。修好后仍无画面，再依次确认：图传是否通电、频道对不对（A1=5865 等）、模拟/HDZero 模式选对、`fpvDROID.log` 里是否在刷 `stray bank` / `the chip skipped` —— 在刷就是 USB 侧收不动（见上一条）。 |
@@ -191,6 +188,16 @@ fpvDROID-windows\
 * **DJI 只识别、不解码**：频谱页能认出 DJI（V1/V2、O3、O4）的数字图传信号并把它对到频道上，但不会出画面，也不能守频。DJI 的图传是加密的，上游 `dsp/digital.h` 写明了 *Nothing is decoded*；要画面只能用 DJI 自己的眼镜 / APP。HDZero 是能解码的，那是另一条链路（`HDZero 接收`）。
 
 ## 10. 变更记录
+
+### v1.0.12（2026-12-13）
+
+* 修：**打开适配器太慢**。`tools\fix-driver.ps1` 以前用 `Get-PnpDevice` / `Get-PnpDeviceProperty` 问设备挂在哪个驱动上——这台机器上每次要 20 秒以上，UAC 点完还得干等，全流程 10 秒左右。现在改为直接读 `HKLM\SYSTEM\CurrentControlSet\Enum\USB\VID_0BDA&PID_B812` 的 `Service`/`ClassGUID`（约 1 毫秒），WinUSB 的 INF 路径也缓存到 `tools\winusb-inf.txt`；重绑成功后改为轮询（50 ms 一步）而不是固定睡 0.9 秒。**整个脚本从 20 秒级降到 0.6 秒**（实测 637 ms，含 PowerShell 冷启动）。
+* 修：**提前申请管理员权限**。程序打开适配器前先读同一个注册表键，发现设备在网卡驱动上就立刻弹 UAC，不再先试一次必然失败的 open、也不再先把芯片切到 USB3（那一步会让设备再被抢一次）。
+* 修：重试节奏 700 ms × 60 次 → 200 ms × 200 次；USB2→USB3 轮询 250 ms × 20 → 100 ms × 30，且**只尝试一次**（以前每次重试都会再跑一遍最多 5 秒的切换）。
+* 修：`probe_rtl()` 现在认识 `0x0bda/0xb812`（以前只认 8812/8821/8822 那批 PID，所以插着 8812BU 也会说"没有检测到设备"）。
+* 改：安装文档从「三步」变「两步」——换驱动不再是用户要做的步骤，UAC 点「是」就行；`修复驱动.bat` 降为自动重绑失败时的兜底。
+* 加：`fpvDROID.log` 里记一行 `usb: adapter opened in X.XX s`，出问题好对照。
+* 不改行为：驱动绑定目标、速率、扫描、守频、全屏、DJI 刻度全部和 v1.0.11 一样。
 
 ### v1.0.11（2026-12-14）
 
