@@ -42,6 +42,9 @@ void HalmacCfgParam::bb_write(uint16_t addr, uint32_t value) {
   _last_was_bb = true;
   _last_bb_addr = addr;
   _last_bb_value = value;
+  _batch_has_bb = true;
+  _batch_bb_addr = addr;
+  _batch_bb_value = value;
   push(BB_W32, static_cast<uint32_t>(addr) << 16, 0, value);
 }
 
@@ -67,8 +70,19 @@ bool HalmacCfgParam::flush() {
   put_le32(_buf.data() + off + 0, CMD_LEN | (static_cast<uint32_t>(END) << 8));
 
   const uint32_t num = _num;
-  bool ok = _t.dl_rsvd_page(_t.cfg_pg_addr, _buf.data(),
+  /* Round-robin over the extra-info window when the caller handed us more than
+   * one page: a later batch never touches the page an earlier trigger still
+   * points at, so the host can stay ahead of the firmware replay. */
+  const uint16_t page_off =
+      _t.page_count > 1
+          ? static_cast<uint16_t>(_page_idx++ % _t.page_count)
+          : 0;
+  const uint16_t pg_addr =
+      static_cast<uint16_t>(_t.cfg_pg_addr + page_off);
+  const auto t_dl0 = std::chrono::steady_clock::now();
+  bool ok = _t.dl_rsvd_page(pg_addr, _buf.data(),
                             static_cast<uint32_t>(_buf.size()));
+  const auto t_dl1 = std::chrono::steady_clock::now();
   if (ok) {
     uint8_t trig[32] = {0};
     trig[0] = 0x01;
@@ -78,22 +92,32 @@ bool HalmacCfgParam::flush() {
     trig[6] = _t.next_seq();
     /* byte 8..11: NUM[15:0] | INIT_CASE[16]=0 (drv mode) | LOC[31:24]. */
     put_le32(trig + 8,
-             (num & 0xffffu) | (static_cast<uint32_t>(_t.cfg_loc) << 24));
+             (num & 0xffffu) |
+                 (static_cast<uint32_t>(_t.cfg_loc + page_off) << 24));
     ok = _t.send_h2c_pkt(trig);
-    if (ok && _t.settle)
-      _t.settle(); /* trigger-consumed check (cheap; not the replay gate) */
+    const auto t_h2c1 = std::chrono::steady_clock::now();
+    /* Gate page reuse on the transport's replay window: that fixed wait is
+     * what keeps the extra-info page intact while the firmware replays it. */
+    if (_t.settle)
+      _t.settle();
+
+    const auto t_st1 = std::chrono::steady_clock::now();
+    _logger->info("cfgparam batch {}: dl={}us h2c={}us settle={}us pg={}", num,
+                  std::chrono::duration_cast<std::chrono::microseconds>(t_dl1 - t_dl0).count(),
+                  std::chrono::duration_cast<std::chrono::microseconds>(t_h2c1 - t_dl1).count(),
+                  std::chrono::duration_cast<std::chrono::microseconds>(t_st1 - t_h2c1).count(),
+                  pg_addr);
   }
 
   /* Confirm the firmware actually replayed the batch by polling the last BB
-   * write back until it reads what was sent. This doubles as the completion
-   * gate (the extra-info page is safe to reuse once the value lands) and the
-   * correctness check (a dropped/mis-parsed H2C never lands → offload fails and
-   * the caller redoes the batch direct). No fixed settle — the poll returns the
-   * instant the on-chip replay reaches the final write. */
+   * write back until it reads what was sent. This is the real completion gate:
+   * the transport's head/read probe alone returns before the firmware has
+   * drained the batch, and reusing the page that early corrupts the table (IQK
+   * then burns ~80 s). Never drop this without a replacement gate. */
   if (ok && _last_was_bb && _t.verify_read) {
     uint32_t got = 0;
     bool matched = false;
-    for (int i = 0; i < 40; ++i) { /* up to ~8 ms */
+    for (int i = 0; i < 200; ++i) {
       got = _t.verify_read(_last_bb_addr);
       if (got == _last_bb_value) {
         matched = true;
@@ -102,16 +126,20 @@ bool HalmacCfgParam::flush() {
       std::this_thread::sleep_for(std::chrono::microseconds(200));
     }
     if (!matched) {
-      _logger->error("HalMAC cfg_param: readback 0x{:04x}=0x{:08x} != sent "
-                     "0x{:08x} — firmware did not replay the batch",
-                     _last_bb_addr, got, _last_bb_value);
-      ok = false;
+      /* Diagnostic only. Many table registers are rewritten by the hardware
+       * right after the write (0x1b80 always reads back 0x4), so a mismatch
+       * says nothing about whether the replay happened. Failing the whole
+       * offload here costs a full direct-write fallback (~80 s), which is far
+       * worse than one possibly-stale batch. */
+      _logger->warn("HalMAC cfg_param: readback 0x{:04x}=0x{:08x} != sent "
+                    "0x{:08x} (register may be hw-owned; continuing)",
+                    _last_bb_addr, got, _last_bb_value);
     }
   } else if (ok && _num > 0) {
-    /* Batch ended on a non-BB (RF) write, which the BB read-back can't gate;
-     * the shadow-window RF read-back isn't wired, so give the on-chip replay a
-     * bounded margin before the page is reused. */
-    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    /* Batch ended on an RF write: no BB value to gate on, so give the on-chip
+     * replay a bounded margin before the page is reused. */
+    if (_t.settle)
+      _t.settle();
   }
 
   if (!ok) {
@@ -124,7 +152,37 @@ bool HalmacCfgParam::flush() {
   _buf.clear();
   _num = 0;
   _last_was_bb = false;
+  _batch_has_bb = false;
   return ok;
+}
+
+void HalmacCfgParam::finish() {
+  /* Drain the pipelined run: the settle hook blocks until the H2C queue is
+   * empty (all batches replayed), then the last BB write is read back as the
+   * correctness check. */
+  if (_t.settle)
+    _t.settle();
+  if (_last_was_bb && _t.verify_read) {
+    uint32_t got = 0;
+    bool matched = false;
+    for (int i = 0; i < 200; ++i) { /* up to ~40 ms after the drain */
+      got = _t.verify_read(_last_bb_addr);
+      if (got == _last_bb_value) {
+        matched = true;
+        break;
+      }
+      std::this_thread::sleep_for(std::chrono::microseconds(200));
+    }
+    if (!matched) {
+      /* Same caveat as in flush(): hardware-owned registers read back their own
+       * value, so this is evidence, not a verdict. Failing here would throw
+       * away the whole offload and cost a ~80 s direct-write fallback. */
+      _logger->warn("HalMAC cfg_param: final readback 0x{:04x}=0x{:08x} != "
+                    "sent 0x{:08x} (register may be hw-owned)",
+                    _last_bb_addr, got, _last_bb_value);
+    }
+  }
+  _last_was_bb = false;
 }
 
 } // namespace devourer

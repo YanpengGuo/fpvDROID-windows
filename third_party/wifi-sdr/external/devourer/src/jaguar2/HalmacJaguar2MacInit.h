@@ -85,6 +85,8 @@ public:
   /* Block until the firmware has drained the H2C queue (HEAD == READ_ADDR),
    * i.e. the last trigger was consumed — so the extra-info page is reusable. */
   void wait_h2c_drained(uint32_t timeout_ms = 20);
+  /* Number of H2C extra-info pages available as a cfg_param buffer window. */
+  uint16_t cfg_param_pages() const;
   /* Reserved H2C-extra-info page (absolute TX-FIFO page) that holds the
    * cfg_param command buffer, and its LOC (page offset from the rsvd boundary)
    * for the CFG_PARAM trigger. Valid after init_trx_cfg(). */

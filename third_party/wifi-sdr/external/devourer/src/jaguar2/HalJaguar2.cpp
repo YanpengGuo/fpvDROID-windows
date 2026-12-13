@@ -515,10 +515,18 @@ void HalJaguar2::apply_bb_rf_agc_tables(uint8_t rfe_type,
   const auto agc_tab = _tables->agc_tab();
   _logger->info("Jaguar2: applying BB phy_reg ({} words) + agc_tab ({} words){}",
                 phy_reg.len, agc_tab.len, cfg ? " [fw-offload]" : "");
+  const auto t_bb0 = std::chrono::steady_clock::now();
+  const uint64_t cmd0 = cfg ? cfg->total() : 0;
   PhyTableLoader::Load(phy_reg.data, phy_reg.len, ctx, bb);
+  const uint64_t cmd1 = cfg ? cfg->total() : 0;
   PhyTableLoader::Load(agc_tab.data, agc_tab.len, ctx, bb);
+  const uint64_t cmd2 = cfg ? cfg->total() : 0;
   if (cfg)
     cfg->flush(); /* land all BB/AGC before the RF walk starts */
+  const auto t_bf1 = std::chrono::steady_clock::now();
+  if (cfg)
+    _logger->info("Jaguar2: bb+agc tables flushed in {} ms",
+                  std::chrono::duration_cast<std::chrono::milliseconds>(t_bf1 - t_bb0).count());
 
   auto rf = [this, cfg, offload_rf](uint8_t path, uint32_t a, uint32_t v) {
     if (offload_rf && cfg && cfg->ok()) {
@@ -544,8 +552,16 @@ void HalJaguar2::apply_bb_rf_agc_tables(uint8_t rfe_type,
   if (radiob.len)
     PhyTableLoader::Load(radiob.data, radiob.len, ctx,
                          [&rf](uint32_t a, uint32_t v) { rf(1, a, v); });
+  const uint64_t cmd3 = cfg ? cfg->total() : 0;
   if (cfg)
     cfg->flush(); /* drain any RF batch (and the BB remainder on !offload_rf) */
+  if (cfg) {
+    const auto t_rf1 = std::chrono::steady_clock::now();
+    _logger->info("Jaguar2: phy table command split: bb={} agc={} rf={}; "
+                  "bb_rf_ms={}",
+                  cmd1 - cmd0, cmd2 - cmd1, cmd3 - cmd2,
+                  std::chrono::duration_cast<std::chrono::milliseconds>(t_rf1 - t_bb0).count());
+  }
 
   phydm_pre_post_setting(/*post=*/true);
 

@@ -460,18 +460,35 @@ uint16_t HalmacJaguar2MacInit::cfg_param_page() const {
 
 uint16_t HalmacJaguar2MacInit::cfg_param_loc() const { return RSVD_PG_DRV_NUM; }
 
+uint16_t HalmacJaguar2MacInit::cfg_param_pages() const {
+  return RSVD_PG_H2C_EXTRAINFO_NUM;
+}
+
 void HalmacJaguar2MacInit::wait_h2c_drained(uint32_t timeout_ms) {
   /* HEAD advances as packets enter the H2C queue, READ_ADDR as the FW consumes
    * them (get_h2c_buf_free_space_88xx). Equal pointers = the trigger was read;
    * a short settle then covers the on-chip register replay before the caller
    * overwrites the extra-info page for the next batch. */
-  for (uint32_t i = 0; i < timeout_ms; ++i) {
-    const uint32_t head = _device.rtw_read32(REG_H2C_HEAD) & 0x3ffff;
-    const uint32_t rd = _device.rtw_read32(REG_H2C_READ_ADDR) & 0x3ffff;
-    if (head == rd)
-      break;
-    std::this_thread::sleep_for(std::chrono::microseconds(200));
+  /* What this wait has to cover is the on-chip replay of the whole batch: the
+   * next batch overwrites this extra-info page, so returning early corrupts the
+   * table (IQK then spins for ~80 s). The HEAD/READ_ADDR pair only says the
+   * trigger was consumed -- on WinUSB it reads equal almost immediately, long
+   * before the replay reaches the extra-info page -- so it cannot gate. Bound
+   * the wait by wall clock instead. Measured on RTL8812BU: 30 ms per
+   * 160-command batch is enough; the original 250 ms cap was 8x too generous
+   * and cost ~4 s over a full table load. WSDR_SETTLE_MS overrides it.
+   */
+  uint32_t settle_ms = 30;
+  if (const char *env = std::getenv("WSDR_SETTLE_MS")) {
+    const int v = std::atoi(env);
+    if (v > 0)
+      settle_ms = static_cast<uint32_t>(v);
   }
+  const auto t0 = std::chrono::steady_clock::now();
+  while (std::chrono::duration_cast<std::chrono::milliseconds>(
+             std::chrono::steady_clock::now() - t0)
+             .count() < static_cast<long long>(settle_ms))
+    std::this_thread::sleep_for(std::chrono::microseconds(500));
 }
 
 bool HalmacJaguar2MacInit::send_fw_general_info(uint8_t rfe_type, bool r2t2r,

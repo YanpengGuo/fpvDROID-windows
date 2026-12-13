@@ -79,6 +79,16 @@ void RtlJaguar2Device::bring_up(SelectedChannel channel) {
   const uint8_t bw_final = static_cast<uint8_t>(channel.ChannelWidth);
   const bool nb = (bw_final == 5 || bw_final == 6);
   _hal.coex_forget();
+  /* Stage timing: printed once per open, so a slow bring-up can be attributed
+   * to a stage instead of guessed at. Cheap (six clock reads). */
+  const auto t_bring = std::chrono::steady_clock::now();
+  auto lap_ms = [this, t_bring](const char *what) {
+    const auto ms = static_cast<long long>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - t_bring)
+            .count());
+    _logger->info("Timing: {} at {} ms", what, ms);
+  };
   const uint8_t bw = nb ? 0 : bw_final;
   /* DLFW download BEFORE trx/queue config (HalMAC order): running init_trx first
    * over-allocates the FIFOPAGE queues and wedges the DLFW bcn-valid.
@@ -120,6 +130,7 @@ void RtlJaguar2Device::bring_up(SelectedChannel channel) {
     _hal.read_chip_version();
     _macinit.init_system_cfg(channel.ChannelWidth, _hal.chip_version().cut);
     fw_ok = _fw.download_default_firmware();
+    lap_ms("dlfw");
   }
   if (!fw_ok)
     throw std::runtime_error("RtlJaguar2Device: firmware DLFW failed");
@@ -135,6 +146,7 @@ void RtlJaguar2Device::bring_up(SelectedChannel channel) {
     _macinit.init_usb_cfg(); /* PCIe RX = the BD ring, no RX-DMA agg cfg */
   _macinit.enable_bb_rf(true);
   _logger->info("RtlJaguar2Device: MAC cfg + BB/RF enabled");
+  lap_ms("mac_cfg+bbrf");
 
   uint8_t rfe = _hal.read_efuse_rfe();
   /* The kernel uses rfe_type=3 for the T3U even with an unprogrammed efuse
@@ -177,8 +189,14 @@ void RtlJaguar2Device::bring_up(SelectedChannel channel) {
     tp.verify_read = [this](uint16_t a) { return _device.rtw_read32(a); };
     tp.cfg_pg_addr = _macinit.cfg_param_page();
     tp.cfg_loc = _macinit.cfg_param_loc();
+    /* 160 commands is exactly one extra-info page, and one page is all this
+     * firmware will replay: batches that span pages never land (measured), and
+     * a single page keeps the trigger's NUM/LOC pair self-consistent. */
+    tp.page_count = 1;
+    tp.max_cmds = 160;
     devourer::HalmacCfgParam cfg(tp, _logger);
     _hal.apply_bb_rf_agc_tables(rfe, &cfg, /*offload_rf=*/(ofld & 2) != 0);
+    cfg.finish();
     if (!cfg.ok()) {
       _logger->warn("RtlJaguar2Device: fw table offload failed — re-applying "
                     "tables direct");
@@ -199,11 +217,14 @@ void RtlJaguar2Device::bring_up(SelectedChannel channel) {
    * BEFORE config_trx_mode — the mode-table window writes there (RF 0xef
    * toggles) alias the RF 0x51/0x52 reads the PA-bias word is recomposed
    * from. */
+  lap_ms("phy_tables");
   _hal.kfree_init();
   _hal.config_trx_mode(); /* RF mode table + TX/RX antenna-path HW blocks */
   _hal.set_channel_bw(static_cast<uint8_t>(channel.Channel), bw, rfe,
                       channel.ChannelOffset);
-  _hal.do_lck(); /* LC calibration — lock the RF LO */
+  lap_ms("set_channel");
+  _hal.do_lck();
+  lap_ms("lck"); /* LC calibration — lock the RF LO */
 
   /* IQK runs by default on both variants (DEVOURER_SKIP_IQK to skip). The 8821C
    * halrf_iqk_8821c port reports a clean pass and — with the AFE quad
@@ -216,6 +237,7 @@ void RtlJaguar2Device::bring_up(SelectedChannel channel) {
       _hal.chip_version().rf_2t2r != 0);
   if (!_cfg.tuning.skip_iqk) {
     _cal->iqk_trigger(channel.Channel <= 14);
+    lap_ms("iqk");
   } else {
     _logger->info("Jaguar2: IQK SKIPPED (tuning.skip_iqk)");
   }

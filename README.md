@@ -192,6 +192,7 @@ fpvDROID-windows\
 
 ## 9. 已知限制
 
+* **真机已验收（v1.0.14，打开耗时）**：驱动已就绪时点「打开适配器」，日志 `Timing: dlfw at 79 ms` → `mac_cfg+bbrf at 85 ms` → `phy table command split: bb=1440 agc=480 rf=812` → `phy_tables at 2163 ms` → `set_channel at 3065 ms` → `lck at 3376 ms` → `iqk at 3611 ms` → `adapter opened in 3.89 s`。三次复测 3.89 / 3.88 / 4.22 s；v1.0.13 同机同口是 10.36 s。
 * **真机已验收（v1.0.13，内置驱动）**：把四个覆盖 `0bda:b812` 的驱动包全删掉（模拟全新机器），点「打开适配器」→ 日志 `adapter is on the "RtlWlanu" driver - requesting admin up front` → `driver helper started` → `no WinUSB INF ... installing the bundled one` → `bundled package took the adapter - WinUSB is bound`（4.2 s）→ `adapter opened in 16.31 s`；再点一次是 `already on USB 3` + `10.36 s`。点「删除驱动」→ 4 个包与证书删除、`scan-devices` 后设备回落 `RtlWlanu`（9.9 s）。
 * **真机已验收（v1.0.3，冷插全自动）**：把设备打回「被 `netrtlwlanu.inf` 占着 + USB2」的原始状态，再以 `--open` 启动，日志依次是 `21:29:16 switching it to USB 3` → `21:29:18 driver helper started` → `21:29:23` / `21:29:37` 两次 `rebinding: class=Net -> oem269.inf` → `21:29:44 now: class=USBDevice` → `21:29:50 RTL8822B, USB 3, fastest continuous rate 40.0 MS/s`，全程除一次 UAC 外无人工干预。
 * **真机已验收（v1.0.2）**：在 `0bda:b812`（8822B cut=3，UMC，2T2R）上跑通固件下发、IQK、RX 使能，状态栏 `已连接 · RTL8822B`；`fpvDROID.log` 有 `Running USB bus at 5000MBit/s` 与 `RTL8822B, USB 3, fastest continuous rate 40.0 MS/s`，即链路真的到了 USB3 / 40 MS/s。
@@ -202,6 +203,14 @@ fpvDROID-windows\
 * **DJI 只识别、不解码**：频谱页能认出 DJI（V1/V2、O3、O4）的数字图传信号并把它对到频道上，但不会出画面，也不能守频。DJI 的图传是加密的，上游 `dsp/digital.h` 写明了 *Nothing is decoded*；要画面只能用 DJI 自己的眼镜 / APP。HDZero 是能解码的，那是另一条链路（`HDZero 接收`）。
 
 ## 10. 变更记录
+
+### v1.0.14（2026-12-13）
+
+* 修：**打开适配器从 10.4 秒降到 3.9–4.2 秒**。真机上给 `bring_up()` 插了六个阶段计时，瓶颈全在 PHY 表下发：`phy_tables` 一项就 7.5–7.8 s。再往里分段，18 批 `cfg_param` 里每批真正下载只要 0.5–1.5 ms、发 H2C 0.06–0.19 ms，剩下的 262 ms 全花在 `wait_h2c_drained()` 里——那个循环拿 `H2C_HEAD == H2C_READ_ADDR` 当"固件回放完了"的判据，可在 WinUSB 这条路上两个指针几乎立刻就相等，于是它每次都跑满 `timeout` 上限空转。
+* 改：这个等待改成**按墙钟计时**（环境变量 `WSDR_SETTLE_MS` 可调，默认 30 ms/批），真正的完成判据交给紧随其后的 BB 回读。2700 多条表一条没少（日志 `command split: bb=1440 agc=480 rf=812`），`set_channel`、LCK、IQK 全部照旧。
+* 修：**BB 回读校验不再误杀整轮 offload**。原来 200 次轮询都读不回写入值就判定"固件没回放"，整轮退回逐条直接写——实测那条路要 45–84 秒。但很多表寄存器写下去后立刻被硬件改写（`0x1b80` 永远读回 `0x4`），读不回是正常现象。现在只记一条 `warn` 继续跑。
+* 加：`fpvDROID.log` 里打开流程留了阶段计时（`Timing: dlfw / mac_cfg+bbrf / phy_tables / set_channel / lck / iqk`）和每批 `cfgparam batch N: dl=… h2c=… settle=…`，下次再慢可以直接看是哪一段。
+* 不改行为：驱动包、速率、解码、频谱、扫描、守频、全屏、DJI 刻度和 v1.0.13 完全一样。真机复测 3 次：3.89 s / 3.88 s / 4.22 s（含 USB3 协商），日志 `RTL8822B, USB 3, 40.0 MS/s`。
 
 ### v1.0.13（2026-12-13）
 

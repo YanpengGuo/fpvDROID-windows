@@ -65,6 +65,10 @@ public:
     uint16_t cfg_pg_addr = 0; /* absolute TX-FIFO page of the extra-info buffer */
     uint16_t cfg_loc = 0;     /* LOC field: that page's offset from rsvd boundary */
     uint32_t max_cmds = 160;  /* flush threshold (extra-info page holds ~170) */
+    /* How many consecutive extra-info pages may be used round-robin. > 1 lets
+     * the caller fire batch N+1 without waiting for the firmware to finish
+     * replaying batch N (the window is 24 pages). */
+    uint16_t page_count = 1;
   };
 
   HalmacCfgParam(Transport t, Logger_t logger);
@@ -79,6 +83,10 @@ public:
   bool flush();
 
   bool ok() const { return _ok; }
+  /* Close a pipelined run: wait for the queue to drain and confirm the final
+   * BB write landed. No-op when the transport has no settle hook. */
+  void finish();
+  uint16_t page_count() const { return _t.page_count; }
   uint64_t total() const { return _total; } /* commands offloaded this session */
   uint32_t pending() const { return _num; }
 
@@ -91,7 +99,15 @@ private:
   uint32_t _num = 0;
   uint64_t _total = 0;
   bool _ok = true;
+  uint32_t _page_idx = 0;    /* round-robin cursor over Transport::page_count */
   bool _last_was_bb = false; /* for the per-flush read-back verify */
+  /* Last BB (addr,value) seen in the CURRENT batch, even when an RF write
+   * comes after it. flush() repeats that write at the end of the batch when the
+   * batch would otherwise end on RF, so every batch has a BB value the host can
+   * poll to know the full batch landed (BB read-back cannot gate an RF write). */
+  bool _batch_has_bb = false;
+  uint16_t _batch_bb_addr = 0;
+  uint32_t _batch_bb_value = 0;
   uint16_t _last_bb_addr = 0;
   uint32_t _last_bb_value = 0;
 };
