@@ -34,7 +34,9 @@ struct Ui {
   int wheel = 0;
   bool consumed = false;
 
-  bool inside(const RECT &r) const { return mx >= r.left && mx < r.right && my >= r.top && my < r.bottom; }
+  bool inside(const RECT &r) const {
+    return mx >= r.left && mx < r.right && my >= r.top && my < r.bottom;
+  }
   bool hover(const RECT &r) const { return inside(r); }
   // True once for the control under the last left click.
   bool take_click(const RECT &r) {

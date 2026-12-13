@@ -602,13 +602,17 @@ void paint_sidebar(App &a, HDC dc, const RECT &side) {
   RECT edge{side.left, side.top, side.left + 1, side.bottom};
   ui_fill(dc, edge, a.theme.line);
 
+  // the wheel scrolls this panel by starting the layout higher up; everything below -- drawing and the hit tests
+  // alike -- then works in one set of screen coordinates, so a scrolled control is clickable where it is seen
+  const int view_h = (side.bottom - side.top) - 12;
+  a.side_scroll = std::clamp(a.side_scroll, 0, std::max(0, a.side_content - view_h + 8));
+
   const int saved_dc = SaveDC(dc);
   IntersectClipRect(dc, side.left + 1, side.top, side.right, side.bottom);
-  if (a.side_scroll) SetViewportOrgEx(dc, 0, -a.side_scroll, nullptr);
 
   const int x = side.left + 14;
   const int w = (side.right - side.left) - 28;
-  int y = side.top + 12;
+  int y = side.top + 12 - a.side_scroll;
 
   // adapter
   y = section(dc, a.theme, x, y, w, L"适配器");
@@ -885,7 +889,7 @@ void paint_sidebar(App &a, HDC dc, const RECT &side) {
     }
     y += 30;
   }
-  a.side_content = y - side.top + 12;
+  a.side_content = y + a.side_scroll - side.top + 12;
   RestoreDC(dc, saved_dc);
 }
 
@@ -902,6 +906,7 @@ void paint(App &a) {
   ui.t = &a.theme;
   ui.mx = a.mx_cache;
   ui.my = a.my_cache;
+  ui.down = a.mouse_down;
 
   ui_fill(dc, c, a.theme.bg);
 
@@ -1032,15 +1037,17 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         a->mx_cache = GET_X_LPARAM(lp);
         a->my_cache = GET_Y_LPARAM(lp);
         SetCapture(hwnd);
+        InvalidateRect(hwnd, nullptr, FALSE);
       }
       return 0;
     case WM_LBUTTONUP:
       if (a) {
         a->mouse_down = false;
         ReleaseCapture();
+        a->mx_cache = GET_X_LPARAM(lp);
+        a->my_cache = GET_Y_LPARAM(lp);
         a->ui.has_click = true;
         a->ui.click = POINT{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
-        a->ui.drag_id = 0;
         InvalidateRect(hwnd, nullptr, FALSE);
       }
       return 0;

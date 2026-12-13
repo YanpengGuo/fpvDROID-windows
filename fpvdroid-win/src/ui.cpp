@@ -146,16 +146,17 @@ bool ui_slider(Ui &ui, int id, const RECT &r, double *value, double lo, double h
                const std::wstring &shown) {
   const bool hot = ui.hover(r);
   if (hot && ui.down && ui.drag_id == 0) ui.drag_id = id;
-  if (!ui.down && ui.drag_id == id) ui.drag_id = 0;
 
   const int track_y = r.top + 30;
   RECT track{r.left, track_y - 2, r.right, track_y + 2};
 
-  if (ui.down && ui.drag_id == id && r.right > r.left + 4) {
+  // apply while held, and once more on the frame the button came up, so the value lands where the pointer did
+  if (ui.drag_id == id && r.right > r.left + 4) {
     double frac = double(ui.mx - r.left) / double(r.right - r.left);
     frac = frac < 0 ? 0 : (frac > 1 ? 1 : frac);
     *value = lo + frac * (hi - lo);
   }
+  if (!ui.down && ui.drag_id == id) ui.drag_id = 0;
   const double frac = hi > lo ? (*value - lo) / (hi - lo) : 0;
   ui_text(ui.dc, r.left, r.top + 2, caption, 12, ui.t->dim);
   const int w = ui_text_w(ui.dc, shown, 12);
